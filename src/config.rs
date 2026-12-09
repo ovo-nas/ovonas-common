@@ -234,8 +234,11 @@ impl Config {
 
     /// 结构性校验；语义校验（例如容器内是否真的存在该路径）留给启动流程。
     pub fn validate(&self) -> Result<(), Error> {
-        if self.server.bind.is_empty() {
-            return Err(Error::Config("server.bind 不能为空".to_owned()));
+        if self.server.bind.parse::<std::net::SocketAddr>().is_err() {
+            return Err(Error::Config(format!(
+                "server.bind 必须是 host:port 形式（当前：{}）",
+                self.server.bind
+            )));
         }
         if !self.helper.socket.is_absolute() {
             return Err(Error::Config("helper.socket 必须是绝对路径".to_owned()));
@@ -245,8 +248,18 @@ impl Config {
                 "helper.ticket_ttl_secs 必须在 1..=600 秒之间（规格建议 120 秒）".to_owned(),
             ));
         }
-        if self.database.path.as_os_str().is_empty() {
-            return Err(Error::Config("database.path 不能为空".to_owned()));
+        if !self.database.path.is_absolute() {
+            return Err(Error::Config(
+                "database.path 必须是绝对路径".to_owned(),
+            ));
+        }
+        if !self.storage.pool_root.is_absolute() {
+            return Err(Error::Config(
+                "storage.pool_root 必须是绝对路径（严格沙箱依赖它）".to_owned(),
+            ));
+        }
+        if self.auth.pam_service.trim().is_empty() {
+            return Err(Error::Config("auth.pam_service 不能为空".to_owned()));
         }
         if self.auth.session_absolute_hours <= 0 || self.auth.session_idle_minutes <= 0 {
             return Err(Error::Config("会话过期时间必须为正数（§21.1）".to_owned()));
@@ -284,6 +297,27 @@ mod tests {
     #[test]
     fn rejects_bad_ticket_ttl() {
         let text = "[helper]\nticket_ttl_secs = 0\n";
+        assert!(Config::from_toml(text).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_bind_address() {
+        let text = "[server]\nbind = \"not-a-socket\"\n";
+        assert!(Config::from_toml(text).is_err());
+    }
+
+    #[test]
+    fn rejects_relative_paths() {
+        let text = "[database]\npath = \"data/ovonas.db\"\n";
+        assert!(Config::from_toml(text).is_err());
+
+        let text = "[storage]\npool_root = \"srv/ovonas-data\"\n";
+        assert!(Config::from_toml(text).is_err());
+    }
+
+    #[test]
+    fn rejects_empty_pam_service() {
+        let text = "[auth]\npam_service = \"  \"\n";
         assert!(Config::from_toml(text).is_err());
     }
 
