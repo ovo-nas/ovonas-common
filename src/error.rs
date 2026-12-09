@@ -41,6 +41,19 @@ pub mod codes {
     // 任务
     pub const TASK_NOT_FOUND: &str = "task.not_found";
     pub const TASK_INTERRUPTED: &str = "task.interrupted";
+
+    // 用户与组（P1）
+    pub const USER_NOT_FOUND: &str = "user.not_found";
+    pub const USERNAME_TAKEN: &str = "user.username_taken";
+    pub const USER_DISABLED: &str = "user.disabled";
+    pub const USER_LAST_ADMIN: &str = "user.last_administrator";
+    pub const GROUP_NOT_FOUND: &str = "group.not_found";
+    pub const GROUP_NAME_TAKEN: &str = "group.name_taken";
+    pub const GROUP_MEMBER_EXISTS: &str = "group.member_exists";
+    pub const GROUP_MEMBER_NOT_FOUND: &str = "group.member_not_found";
+
+    // 设置（P1）
+    pub const SETTINGS_UNSUPPORTED_KEY: &str = "settings.unsupported_key";
 }
 
 /// 面向客户端的结构化错误。

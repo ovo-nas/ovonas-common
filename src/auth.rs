@@ -115,7 +115,13 @@ pub fn allows(role: Role, permission: Permission) -> Scope {
             R::User | R::ReadOnly => Deny,
         },
 
-        P::ConfigEdit | P::AuditView => match role {
+        // ADR-0005：Operator 只能**查看**原始配置，编辑仅限 Administrator。
+        P::ConfigEdit => match role {
+            R::Administrator => Allow,
+            R::Operator | R::User | R::ReadOnly => Deny,
+        },
+
+        P::AuditView => match role {
             R::Administrator | R::Operator => Allow,
             R::User | R::ReadOnly => Deny,
         },
@@ -143,6 +149,16 @@ mod tests {
         for role in [Role::Operator, Role::User, Role::ReadOnly] {
             assert_eq!(allows(role, Permission::StorageDestructive), Scope::Deny);
         }
+    }
+
+    #[test]
+    fn operator_cannot_edit_config_but_can_view_it() {
+        assert!(allows(Role::Operator, Permission::ConfigView).is_allowed());
+        assert_eq!(allows(Role::Operator, Permission::ConfigEdit), Scope::Deny);
+        assert_eq!(
+            allows(Role::Administrator, Permission::ConfigEdit),
+            Scope::Allow
+        );
     }
 
     #[test]

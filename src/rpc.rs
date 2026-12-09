@@ -33,6 +33,7 @@ pub enum OperationKind {
     AppUninstall,
     ConfigRestore,
     FilePurge,
+    UserDelete,
 }
 
 impl OperationKind {
@@ -54,6 +55,7 @@ impl OperationKind {
             Self::AppUninstall => "app.uninstall",
             Self::ConfigRestore => "config.restore",
             Self::FilePurge => "file.purge",
+            Self::UserDelete => "user.delete",
         }
     }
 }
@@ -113,6 +115,10 @@ pub enum RpcRequest {
     GetSystemInfo(GetSystemInfoParams),
     VerifyPassword(VerifyPasswordParams),
     ConsumeTicket(ConsumeTicketParams),
+    GetSystemMetrics(GetSystemMetricsParams),
+    GetNetworkInfo(GetNetworkInfoParams),
+    GetServiceStatus(GetServiceStatusParams),
+    CheckDependencies(CheckDependenciesParams),
 }
 
 /// 白名单方法名（用于未知方法识别与审计）。
@@ -121,6 +127,10 @@ pub const KNOWN_METHODS: &[&str] = &[
     "get_system_info",
     "verify_password",
     "consume_ticket",
+    "get_system_metrics",
+    "get_network_info",
+    "get_service_status",
+    "check_dependencies",
 ];
 
 impl RpcRequest {
@@ -145,6 +155,10 @@ impl RpcRequest {
             Self::GetSystemInfo(_) => "get_system_info",
             Self::VerifyPassword(_) => "verify_password",
             Self::ConsumeTicket(_) => "consume_ticket",
+            Self::GetSystemMetrics(_) => "get_system_metrics",
+            Self::GetNetworkInfo(_) => "get_network_info",
+            Self::GetServiceStatus(_) => "get_service_status",
+            Self::CheckDependencies(_) => "check_dependencies",
         }
     }
 }
@@ -247,6 +261,10 @@ pub enum RpcResult {
     SystemInfo(SystemInfo),
     Reauth(TicketGrant),
     TicketAccepted(TicketAccepted),
+    SystemMetrics(SystemMetrics),
+    NetworkInfo(NetworkInfo),
+    ServiceStatus(ServiceStatusList),
+    Dependencies(DependencyReport),
     Denied(Problem),
 }
 
@@ -347,6 +365,227 @@ pub struct TicketAccepted {
     pub ticket: Ticket,
 }
 
+// ---------------------------------------------------------------------------
+// P1：系统监控 / 网络信息 / 服务状态 / 依赖检查
+//
+// 这些方法全部只读，不携带票据，也不接受任何路径/命令参数；Helper 侧的
+// 程序名与 systemd 单元名都是编译期白名单，避免把 RPC 变成执行面。
+// ---------------------------------------------------------------------------
+
+/// `get_system_metrics` 参数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetSystemMetricsParams {
+    /// CPU 使用率的采样窗口（毫秒）。Helper 会夹到 50..=1000，默认 200。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_millis: Option<u64>,
+}
+
+/// CPU 使用率（两次 `/proc/stat` 采样之间的比例）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CpuMetrics {
+    pub cores: u32,
+    /// 0..=100，保留一位小数。
+    pub usage_percent: f64,
+    pub user_percent: f64,
+    pub system_percent: f64,
+    pub iowait_percent: f64,
+}
+
+/// 内存使用情况（KiB）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryMetrics {
+    pub total_kib: u64,
+    pub available_kib: u64,
+    pub used_kib: u64,
+    pub used_percent: f64,
+}
+
+/// Swap 使用情况（KiB）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwapMetrics {
+    pub total_kib: u64,
+    pub free_kib: u64,
+    pub used_kib: u64,
+}
+
+/// 网络接口累计计数（来自 `/proc/net/dev`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkCounters {
+    pub interface: String,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_errors: u64,
+    pub tx_errors: u64,
+}
+
+/// 块设备累计计数（来自 `/proc/diskstats`，只保留整盘设备）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiskStats {
+    pub device: String,
+    pub reads_completed: u64,
+    pub writes_completed: u64,
+    pub read_sectors: u64,
+    pub write_sectors: u64,
+    pub io_in_progress: u64,
+}
+
+/// 一次完整的系统指标快照。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemMetrics {
+    pub sampled_at: DateTime<Utc>,
+    pub uptime_secs: u64,
+    pub load_average: [f64; 3],
+    pub cpu: CpuMetrics,
+    pub memory: MemoryMetrics,
+    pub swap: SwapMetrics,
+    pub network: Vec<NetworkCounters>,
+    pub disks: Vec<DiskStats>,
+}
+
+/// `get_network_info` 参数（无）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetNetworkInfoParams {}
+
+/// 单个接口的地址。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterfaceAddress {
+    /// 例如 `192.168.1.10` 或 `fe80::1`。
+    pub address: String,
+    pub prefix_len: u8,
+    /// `ipv4` / `ipv6`。
+    pub family: String,
+}
+
+/// 网络接口。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterface {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    pub up: bool,
+    pub loopback: bool,
+    pub addresses: Vec<InterfaceAddress>,
+}
+
+/// 网络配置快照。只读；P1 不做任何修改（§21.4）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInfo {
+    pub hostname: String,
+    pub interfaces: Vec<NetworkInterface>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_interface: Option<String>,
+    pub dns_servers: Vec<String>,
+    pub search_domains: Vec<String>,
+}
+
+/// `get_service_status` 参数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GetServiceStatusParams {
+    /// 只接受 Helper 白名单内的单元名；未知名字会被忽略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<Vec<String>>,
+}
+
+/// 单个 systemd 单元状态。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatus {
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// `loaded` / `not-found` / `masked` 等（systemctl `LoadState`）。
+    pub load_state: String,
+    /// `active` / `inactive` / `failed` / `unknown`。
+    pub active_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sub_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_file_state: Option<String>,
+    /// 单元文件是否存在（`LoadState != not-found`）。
+    pub present: bool,
+}
+
+/// `get_service_status` 结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceStatusList {
+    pub services: Vec<ServiceStatus>,
+}
+
+/// `check_dependencies` 参数（无）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CheckDependenciesParams {}
+
+/// 依赖类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DependencyClass {
+    /// 缺少会禁用核心功能（例如 ext4 文件系统创建）。
+    Required,
+    /// 缺少只禁用对应模块（SMB / NFS / SMART / 容器）。
+    Optional,
+    /// 建议安装，缺失时给出提示。
+    Recommended,
+    /// 检测到互斥/冲突的组件（例如同时存在 docker 与 podman 运行时）。
+    Conflict,
+}
+
+impl DependencyClass {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+            Self::Recommended => "recommended",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+/// 一个被探测的依赖项。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyItem {
+    /// 能力名，例如 `ext4` / `btrfs` / `smb`。
+    pub capability: String,
+    /// 探测的程序名（白名单），例如 `mke2fs`。
+    pub program: String,
+    pub class: DependencyClass,
+    pub present: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 发行版信息（来自 `/etc/os-release`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistroInfo {
+    pub id: String,
+    pub id_like: Vec<String>,
+    pub pretty_name: String,
+}
+
+/// 依赖检查报告。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DependencyReport {
+    pub distro: DistroInfo,
+    pub items: Vec<DependencyItem>,
+    /// 缺失的必需能力名。
+    pub missing_required: Vec<String>,
+    /// 缺失的可选/建议能力名。
+    pub missing_optional: Vec<String>,
+    /// 需要安装的包名（已按发行版映射）。
+    pub install_packages: Vec<String>,
+    /// 面向用户的安装提示，例如 `sudo apt install -y e2fsprogs`；Helper 只生成不执行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install_command: Option<String>,
+    pub checked_at: DateTime<Utc>,
+}
+
 /// 操作摘要的规范化规则（ADR-0002：票据绑定"操作摘要"）。
 ///
 /// 摘要必须由 **Core 与 Helper 用同一套规则**独立计算，否则票据永远对不上：
@@ -369,6 +608,22 @@ pub fn operation_digest(op: OperationKind, target: &str, plan: &serde_json::Valu
     hasher.update([0x1f]);
     hasher.update(canonical_json(plan).as_bytes());
     to_hex(&hasher.finalize())
+}
+
+/// 删除用户票据的稳定目标标识（与用户名解耦，避免改名后票据仍然可用）。
+#[must_use]
+pub fn user_delete_target(user_id: i64) -> String {
+    format!("user:{user_id}")
+}
+
+/// 删除用户的规范化操作摘要。Core、CLI 与前端必须用同一规则计算。
+#[must_use]
+pub fn user_delete_digest(user_id: i64, username: &str) -> String {
+    operation_digest(
+        OperationKind::UserDelete,
+        &user_delete_target(user_id),
+        &serde_json::json!({ "user_id": user_id, "username": username }),
+    )
 }
 
 /// 规范化 JSON：对象键排序递归、数组保序、无多余空白。
@@ -575,5 +830,223 @@ mod digest_tests {
 
         let ping = Request::new(RpcRequest::Ping(PingParams::default()));
         assert!(ping.body.ticket_use().is_none());
+    }
+}
+
+#[cfg(test)]
+mod p1_tests {
+    use super::*;
+
+    fn metrics() -> SystemMetrics {
+        SystemMetrics {
+            sampled_at: DateTime::from_timestamp(0, 0).expect("合法时间戳"),
+            uptime_secs: 42,
+            load_average: [0.1, 0.2, 0.3],
+            cpu: CpuMetrics {
+                cores: 4,
+                usage_percent: 12.5,
+                user_percent: 8.0,
+                system_percent: 4.5,
+                iowait_percent: 0.0,
+            },
+            memory: MemoryMetrics {
+                total_kib: 8_192_000,
+                available_kib: 4_096_000,
+                used_kib: 4_096_000,
+                used_percent: 50.0,
+            },
+            swap: SwapMetrics {
+                total_kib: 1_048_576,
+                free_kib: 1_048_576,
+                used_kib: 0,
+            },
+            network: vec![NetworkCounters {
+                interface: "eth0".to_owned(),
+                rx_bytes: 1,
+                tx_bytes: 2,
+                rx_packets: 3,
+                tx_packets: 4,
+                rx_errors: 0,
+                tx_errors: 0,
+            }],
+            disks: vec![DiskStats {
+                device: "sda".to_owned(),
+                reads_completed: 1,
+                writes_completed: 2,
+                read_sectors: 3,
+                write_sectors: 4,
+                io_in_progress: 0,
+            }],
+        }
+    }
+
+    #[test]
+    fn round_trip_get_system_metrics() {
+        let request = Request::new(RpcRequest::GetSystemMetrics(GetSystemMetricsParams {
+            sample_millis: Some(200),
+        }));
+        let bytes = serde_json::to_vec(&request).expect("serialize");
+        let decoded = Request::decode(&bytes).expect("decode");
+        assert_eq!(decoded.body.method(), "get_system_metrics");
+        match decoded.body {
+            RpcRequest::GetSystemMetrics(params) => {
+                assert_eq!(params.sample_millis, Some(200));
+            }
+            other => panic!("期望 GetSystemMetrics，实际 {other:?}"),
+        }
+
+        let response = Response::ok(request.id(), RpcResult::SystemMetrics(metrics()));
+        let round_trip: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).expect("serialize"))
+                .expect("decode");
+        match round_trip.result {
+            RpcResult::SystemMetrics(value) => assert_eq!(value, metrics()),
+            other => panic!("期望 SystemMetrics，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_trip_network_info() {
+        let info = NetworkInfo {
+            hostname: "nas".to_owned(),
+            interfaces: vec![NetworkInterface {
+                name: "eth0".to_owned(),
+                mac: Some("aa:bb:cc:dd:ee:ff".to_owned()),
+                up: true,
+                loopback: false,
+                addresses: vec![InterfaceAddress {
+                    address: "192.168.1.10".to_owned(),
+                    prefix_len: 24,
+                    family: "ipv4".to_owned(),
+                }],
+            }],
+            default_gateway: Some("192.168.1.1".to_owned()),
+            gateway_interface: Some("eth0".to_owned()),
+            dns_servers: vec!["1.1.1.1".to_owned()],
+            search_domains: vec!["lan".to_owned()],
+        };
+
+        let request = Request::new(RpcRequest::GetNetworkInfo(GetNetworkInfoParams {}));
+        let decoded =
+            Request::decode(&serde_json::to_vec(&request).expect("serialize")).expect("decode");
+        assert_eq!(decoded.body.method(), "get_network_info");
+
+        let response = Response::ok(request.id(), RpcResult::NetworkInfo(info.clone()));
+        let round_trip: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).expect("serialize"))
+                .expect("decode");
+        match round_trip.result {
+            RpcResult::NetworkInfo(value) => assert_eq!(value, info),
+            other => panic!("期望 NetworkInfo，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_trip_service_status() {
+        let request = Request::new(RpcRequest::GetServiceStatus(GetServiceStatusParams {
+            units: Some(vec!["smbd".to_owned()]),
+        }));
+        let decoded =
+            Request::decode(&serde_json::to_vec(&request).expect("serialize")).expect("decode");
+        assert_eq!(decoded.body.method(), "get_service_status");
+
+        let list = ServiceStatusList {
+            services: vec![ServiceStatus {
+                unit: "smbd".to_owned(),
+                description: Some("Samba SMB Daemon".to_owned()),
+                load_state: "loaded".to_owned(),
+                active_state: "active".to_owned(),
+                sub_state: Some("running".to_owned()),
+                unit_file_state: Some("enabled".to_owned()),
+                present: true,
+            }],
+        };
+        let response = Response::ok(request.id(), RpcResult::ServiceStatus(list.clone()));
+        let round_trip: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).expect("serialize"))
+                .expect("decode");
+        match round_trip.result {
+            RpcResult::ServiceStatus(value) => assert_eq!(value, list),
+            other => panic!("期望 ServiceStatus，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn round_trip_dependencies() {
+        let request = Request::new(RpcRequest::CheckDependencies(CheckDependenciesParams {}));
+        let decoded =
+            Request::decode(&serde_json::to_vec(&request).expect("serialize")).expect("decode");
+        assert_eq!(decoded.body.method(), "check_dependencies");
+
+        let report = DependencyReport {
+            distro: DistroInfo {
+                id: "debian".to_owned(),
+                id_like: vec![],
+                pretty_name: "Debian GNU/Linux 13".to_owned(),
+            },
+            items: vec![DependencyItem {
+                capability: "ext4".to_owned(),
+                program: "mke2fs".to_owned(),
+                class: DependencyClass::Required,
+                present: false,
+                version: None,
+                path: None,
+                note: Some("缺少后无法创建 ext4 存储池".to_owned()),
+            }],
+            missing_required: vec!["ext4".to_owned()],
+            missing_optional: vec![],
+            install_packages: vec!["e2fsprogs".to_owned()],
+            install_command: Some("sudo apt install -y e2fsprogs".to_owned()),
+            checked_at: DateTime::from_timestamp(0, 0).expect("合法时间戳"),
+        };
+        let response = Response::ok(request.id(), RpcResult::Dependencies(report.clone()));
+        let round_trip: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).expect("serialize"))
+                .expect("decode");
+        match round_trip.result {
+            RpcResult::Dependencies(value) => assert_eq!(value, report),
+            other => panic!("期望 Dependencies，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn known_methods_match_method_names() {
+        let requests = vec![
+            Request::new(RpcRequest::Ping(PingParams::default())),
+            Request::new(RpcRequest::GetSystemInfo(GetSystemInfoParams {})),
+            Request::new(RpcRequest::GetSystemMetrics(
+                GetSystemMetricsParams::default(),
+            )),
+            Request::new(RpcRequest::GetNetworkInfo(GetNetworkInfoParams {})),
+            Request::new(RpcRequest::GetServiceStatus(
+                GetServiceStatusParams::default(),
+            )),
+            Request::new(RpcRequest::CheckDependencies(CheckDependenciesParams {})),
+        ];
+        for request in requests {
+            assert!(
+                KNOWN_METHODS.contains(&request.body.method()),
+                "{} 必须出现在 KNOWN_METHODS",
+                request.body.method()
+            );
+        }
+        assert_eq!(KNOWN_METHODS.len(), 8);
+    }
+
+    #[test]
+    fn user_delete_digest_binds_id_and_username() {
+        let base = user_delete_digest(7, "alice");
+        assert_eq!(user_delete_target(7), "user:7");
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, user_delete_digest(8, "alice"));
+        assert_ne!(base, user_delete_digest(7, "bob"));
+        assert_eq!(
+            base,
+            operation_digest(
+                OperationKind::UserDelete,
+                "user:7",
+                &serde_json::json!({ "username": "alice", "user_id": 7 })
+            )
+        );
     }
 }
