@@ -1,0 +1,146 @@
+//! 错误模型。
+//!
+//! 对外统一序列化为 `application/problem+json`，并携带**稳定机器码**（§16 / ADR-0007）。
+//! 机器码一旦发布不得修改含义，只能新增。
+
+use serde::{Deserialize, Serialize};
+
+/// 稳定错误码。新增只追加，不复用、不改语义。
+pub mod codes {
+    // 通用
+    pub const INTERNAL: &str = "internal.error";
+    pub const NOT_FOUND: &str = "resource.not_found";
+    pub const CONFLICT: &str = "resource.conflict";
+    pub const VALIDATION: &str = "request.validation_failed";
+    pub const UNAVAILABLE: &str = "service.unavailable";
+    pub const TIMEOUT: &str = "service.timeout";
+
+    // 认证与授权
+    pub const UNAUTHENTICATED: &str = "auth.unauthenticated";
+    pub const FORBIDDEN: &str = "auth.forbidden";
+    pub const REAUTH_REQUIRED: &str = "auth.reauth_required";
+    pub const REAUTH_FAILED: &str = "auth.reauth_failed";
+    pub const LOCKED: &str = "auth.account_locked";
+    pub const CSRF: &str = "auth.csrf_invalid";
+
+    // RPC
+    pub const RPC_PROTOCOL: &str = "rpc.protocol_mismatch";
+    pub const RPC_FRAME_TOO_LARGE: &str = "rpc.frame_too_large";
+    pub const RPC_UNKNOWN_METHOD: &str = "rpc.unknown_method";
+    pub const RPC_PEER_REJECTED: &str = "rpc.peer_rejected";
+    pub const RPC_TICKET_INVALID: &str = "rpc.ticket_invalid";
+    pub const RPC_TICKET_EXPIRED: &str = "rpc.ticket_expired";
+    pub const RPC_TICKET_CONSUMED: &str = "rpc.ticket_consumed";
+    pub const RPC_TARGET_MISMATCH: &str = "rpc.ticket_target_mismatch";
+
+    // 存储
+    pub const STORAGE_DEVICE_BUSY: &str = "storage.device_busy";
+    pub const STORAGE_DEVICE_PROTECTED: &str = "storage.device_protected";
+    pub const STORAGE_DEVICE_UNKNOWN: &str = "storage.device_unknown";
+
+    // 任务
+    pub const TASK_NOT_FOUND: &str = "task.not_found";
+    pub const TASK_INTERRUPTED: &str = "task.interrupted";
+}
+
+/// 面向客户端的结构化错误。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Problem {
+    /// 稳定机器码，例如 `storage.device_busy`。
+    pub code: String,
+    /// 面向人的简短说明（可本地化，机器码不随之变化）。
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// 关联审计 / 请求标识，便于用户在审计日志中定位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_id: Option<String>,
+}
+
+impl std::fmt::Display for Problem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)?;
+        if let Some(detail) = &self.detail {
+            write!(f, "：{detail}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for Problem {}
+
+impl Problem {
+    #[must_use]
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            detail: None,
+            trace_id: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_trace(mut self, trace_id: impl Into<String>) -> Self {
+        self.trace_id = Some(trace_id.into());
+        self
+    }
+}
+
+/// 内部错误类型；所有对外暴露的路径都必须先转换成 [`Problem`]。
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("configuration error: {0}")]
+    Config(String),
+
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("serialization error: {0}")]
+    Serialization(#[from] serde_json::Error),
+
+    #[error("{problem}")]
+    Problem {
+        #[from]
+        problem: Problem,
+    },
+}
+
+impl Error {
+    #[must_use]
+    pub fn problem(&self) -> Problem {
+        match self {
+            Self::Problem { problem } => problem.clone(),
+            Self::Config(message) => Problem::new(codes::INTERNAL, message.clone()),
+            Self::Io(error) => {
+                Problem::new(codes::INTERNAL, "I/O 失败").with_detail(error.to_string())
+            }
+            Self::Serialization(error) => {
+                Problem::new(codes::INTERNAL, "序列化失败").with_detail(error.to_string())
+            }
+        }
+    }
+}
+
+impl From<std::io::Error> for Problem {
+    fn from(value: std::io::Error) -> Self {
+        Self::new(codes::INTERNAL, "I/O 失败").with_detail(value.to_string())
+    }
+}
+
+/// 便捷宏：`problem!(codes::FOO, "message")`。
+#[macro_export]
+macro_rules! problem {
+    ($code:expr, $message:expr) => {
+        $crate::error::Problem::new($code, $message)
+    };
+    ($code:expr, $message:expr, $detail:expr) => {
+        $crate::error::Problem::new($code, $message).with_detail($detail)
+    };
+}
