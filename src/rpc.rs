@@ -124,6 +124,20 @@ pub const KNOWN_METHODS: &[&str] = &[
 ];
 
 impl RpcRequest {
+    /// 取高危操作携带的票据声明；非高危方法返回 `None`。
+    #[must_use]
+    pub fn ticket_use(&self) -> Option<TicketUse> {
+        match self {
+            Self::ConsumeTicket(params) => Some(TicketUse {
+                token: params.token.clone(),
+                op: params.op,
+                target: params.target.clone(),
+                operation_digest: params.operation_digest.clone(),
+            }),
+            _ => None,
+        }
+    }
+
     #[must_use]
     pub fn method(&self) -> &'static str {
         match self {
@@ -333,6 +347,83 @@ pub struct TicketAccepted {
     pub ticket: Ticket,
 }
 
+
+/// 操作摘要的规范化规则（ADR-0002：票据绑定"操作摘要"）。
+///
+/// 摘要必须由 **Core 与 Helper 用同一套规则**独立计算，否则票据永远对不上：
+///
+/// ```text
+/// sha256_hex( op.as_str() 0x1f target 0x1f canonical_json(plan) )
+/// ```
+///
+/// - `0x1f`（Unit Separator）分隔字段，避免 `a + bc` 与 `ab + c` 冲突；
+/// - `canonical_json` 递归按键名排序，数组保持顺序；字符串按 JSON 转义；
+/// - 摘要只覆盖**操作语义**（类型、目标、计划），不覆盖请求时间、用户名等易变字段。
+#[must_use]
+pub fn operation_digest(op: OperationKind, target: &str, plan: &serde_json::Value) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(op.as_str().as_bytes());
+    hasher.update([0x1f]);
+    hasher.update(target.as_bytes());
+    hasher.update([0x1f]);
+    hasher.update(canonical_json(plan).as_bytes());
+    to_hex(&hasher.finalize())
+}
+
+/// 规范化 JSON：对象键排序递归、数组保序、无多余空白。
+#[must_use]
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    use serde_json::Value;
+
+    match value {
+        Value::Null => "null".to_owned(),
+        Value::Bool(boolean) => boolean.to_string(),
+        Value::Number(number) => number.to_string(),
+        Value::String(text) => string_literal(text),
+        Value::Array(items) => {
+            let inner: Vec<String> = items.iter().map(canonical_json).collect();
+            format!("[{}]", inner.join(","))
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort_unstable();
+            let inner: Vec<String> = keys
+                .into_iter()
+                .filter_map(|key| map.get(key).map(|value| format!("{}:{}", string_literal(key), canonical_json(value))))
+                .collect();
+            format!("{{{}}}", inner.join(","))
+        }
+    }
+}
+
+fn string_literal(text: &str) -> String {
+    // serde_json 对 &str 的序列化不会失败；失败时退化为空字符串，摘要仍然确定。
+    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut output = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(output, "{byte:02x}");
+    }
+    output
+}
+
+/// 高危操作必须携带的票据使用声明。
+///
+/// 未来每个高危 RPC 方法都把该结构内嵌在参数里，Helper 侧统一走
+/// [`crate::rpc::RpcRequest::ticket_use`] 取出并校验，避免各方法各写一套。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketUse {
+    pub token: TicketToken,
+    pub op: OperationKind,
+    pub target: String,
+    pub operation_digest: String,
+}
+
 /// 单帧最大 1 MiB（ADR-0009）；大文件走独立通道，不经过 RPC。
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
@@ -403,5 +494,68 @@ mod tests {
             Request::decode(&bytes),
             Err(DecodeError::Malformed(problem)) if problem.code == codes::RPC_FRAME_TOO_LARGE
         ));
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn canonical_json_sorts_keys_recursively() {
+        let left = json!({"b": 1, "a": {"y": [2, 3], "x": "值"}});
+        let right = json!({"a": {"x": "值", "y": [2, 3]}, "b": 1});
+        assert_eq!(canonical_json(&left), canonical_json(&right));
+        assert_eq!(
+            canonical_json(&left),
+            r#"{"a":{"x":"值","y":[2,3]},"b":1}"#
+        );
+    }
+
+    #[test]
+    fn digest_is_stable_across_key_order() {
+        let plan_a = json!({"mount": "/srv/data", "fs": "btrfs", "devices": ["by-id/a", "by-id/b"]});
+        let plan_b = json!({"devices": ["by-id/a", "by-id/b"], "fs": "btrfs", "mount": "/srv/data"});
+        let a = operation_digest(OperationKind::StoragePoolCreate, "/dev/disk/by-id/ata-x", &plan_a);
+        let b = operation_digest(OperationKind::StoragePoolCreate, "/dev/disk/by-id/ata-x", &plan_b);
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|ch| ch.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn digest_binds_operation_target_and_plan() {
+        let plan = json!({"fs": "ext4"});
+        let base = operation_digest(OperationKind::DiskWipe, "/dev/disk/by-id/ata-x", &plan);
+        let other_target = operation_digest(OperationKind::DiskWipe, "/dev/disk/by-id/ata-y", &plan);
+        let other_op = operation_digest(OperationKind::FilesystemCheck, "/dev/disk/by-id/ata-x", &plan);
+        let other_plan = operation_digest(OperationKind::DiskWipe, "/dev/disk/by-id/ata-x", &json!({"fs": "btrfs"}));
+        assert_ne!(base, other_target);
+        assert_ne!(base, other_op);
+        assert_ne!(base, other_plan);
+    }
+
+    #[test]
+    fn separators_prevent_field_concatenation_collisions() {
+        let plan = json!({});
+        let a = operation_digest(OperationKind::Mount, "ab", &plan);
+        let b = operation_digest(OperationKind::Mount, "a", &json!({"b": true}));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn ticket_use_is_exposed_for_high_risk_methods() {
+        let request = Request::new(RpcRequest::ConsumeTicket(ConsumeTicketParams {
+            token: TicketToken::new("t"),
+            op: OperationKind::Mount,
+            target: "/dev/disk/by-id/ata-x".to_owned(),
+            operation_digest: "d".to_owned(),
+        }));
+        let usage = request.body.ticket_use().expect("consume_ticket 属于高危");
+        assert_eq!(usage.op, OperationKind::Mount);
+
+        let ping = Request::new(RpcRequest::Ping(PingParams::default()));
+        assert!(ping.body.ticket_use().is_none());
     }
 }
