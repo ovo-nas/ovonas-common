@@ -71,6 +71,11 @@ pub struct HelperConfig {
     /// Core 专用用户 `nas` 的 uid；安装脚本创建用户后写入，Helper 只接受该 uid 的连接。
     /// 0 表示"未初始化"，此时 Helper 拒绝任何连接（fail-closed）。
     pub core_uid: u32,
+    /// 仅本地开发：允许 Helper 以非 root 运行（`peer_uid != 0`）。
+    ///
+    /// 生产环境必须为 `false`：Helper 需要 root 才能执行挂载、块设备与切换目标 UID。
+    /// 打开后 Core 会接受 `peer_uid` 指定的非 root 进程，**只用于本机体验与集成测试**。
+    pub allow_non_root: bool,
     pub timeout_ms: u64,
     /// 一次性授权的签名密钥文件，仅 Helper 需要读取。
     pub ticket_key_file: PathBuf,
@@ -84,6 +89,7 @@ impl Default for HelperConfig {
             socket: PathBuf::from("/run/ovonas/helper.sock"),
             peer_uid: 0,
             core_uid: 0,
+            allow_non_root: false,
             timeout_ms: 10_000,
             ticket_key_file: PathBuf::from("/var/lib/ovonas/helper-ticket.key"),
             ticket_ttl_secs: 120,
@@ -265,9 +271,9 @@ impl Config {
         if self.auth.login_max_failures == 0 {
             return Err(Error::Config("auth.login_max_failures 不能为 0".to_owned()));
         }
-        if self.helper.peer_uid != 0 {
+        if self.helper.peer_uid != 0 && !self.helper.allow_non_root {
             return Err(Error::Config(format!(
-                "{}: Helper 必须以 root 运行（peer_uid=0）",
+                "{}: Helper 必须以 root 运行（peer_uid=0）；仅本地开发可设 [helper].allow_non_root = true",
                 codes::RPC_PEER_REJECTED
             )));
         }
@@ -320,8 +326,16 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_root_helper() {
+    fn rejects_non_root_helper_by_default() {
         let text = "[helper]\npeer_uid = 1000\n";
         assert!(Config::from_toml(text).is_err());
+    }
+
+    #[test]
+    fn allows_non_root_helper_only_with_explicit_flag() {
+        let text = "[helper]\npeer_uid = 1000\nallow_non_root = true\n";
+        let config = Config::from_toml(text).expect("开发模式配置应通过");
+        assert_eq!(config.helper.peer_uid, 1000);
+        assert!(config.helper.allow_non_root);
     }
 }
