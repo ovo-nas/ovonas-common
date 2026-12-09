@@ -37,6 +37,16 @@ pub mod codes {
     pub const STORAGE_DEVICE_BUSY: &str = "storage.device_busy";
     pub const STORAGE_DEVICE_PROTECTED: &str = "storage.device_protected";
     pub const STORAGE_DEVICE_UNKNOWN: &str = "storage.device_unknown";
+    // 存储（P2 追加；只追加，不复用旧码）
+    pub const STORAGE_POOL_NOT_FOUND: &str = "storage.pool_not_found";
+    /// 计划被阻塞（系统盘、设备忙、RAID 副本不足等，`blockers` 里有明细）。
+    pub const STORAGE_PLAN_BLOCKED: &str = "storage.plan_blocked";
+    /// 计划里的命令不在 Helper 白名单内（或参数不合规），Helper 拒绝执行。
+    pub const STORAGE_COMMAND_REJECTED: &str = "storage.command_rejected";
+    /// 已通过白名单的命令执行失败（退出码非 0）。
+    pub const STORAGE_COMMAND_FAILED: &str = "storage.command_failed";
+    /// 第一阶段未提供安全实现的操作（例如完全清零需要 `dd`，白名单暂不含）。
+    pub const STORAGE_UNSUPPORTED: &str = "storage.operation_unsupported";
 
     // 任务
     pub const TASK_NOT_FOUND: &str = "task.not_found";

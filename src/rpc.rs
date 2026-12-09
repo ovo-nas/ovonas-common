@@ -19,6 +19,8 @@ use crate::secret::SecretString;
 #[serde(rename_all = "snake_case")]
 pub enum OperationKind {
     StoragePoolCreate,
+    /// 显式导入已有文件系统（§21.3：绝不自动接管）。
+    StoragePoolImport,
     StoragePoolDelete,
     StoragePoolDestroy,
     StoragePoolUnmount,
@@ -45,6 +47,7 @@ impl OperationKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::StoragePoolCreate => "storage.pool.create",
+            Self::StoragePoolImport => "storage.pool.import",
             Self::StoragePoolDelete => "storage.pool.delete",
             Self::StoragePoolDestroy => "storage.pool.destroy",
             Self::StoragePoolUnmount => "storage.pool.unmount",
@@ -127,6 +130,16 @@ pub enum RpcRequest {
     GetNetworkInfo(GetNetworkInfoParams),
     GetServiceStatus(GetServiceStatusParams),
     CheckDependencies(CheckDependenciesParams),
+    // ---- P2 存储：只读 ----
+    StorageListDevices(StorageListDevicesParams),
+    // ---- P2 存储：高危（必须携带一次性授权）----
+    StorageCreatePool(StorageCreatePoolParams),
+    StorageImportPool(StorageImportPoolParams),
+    StorageMount(StorageMountParams),
+    StorageUnmount(StorageUnmountParams),
+    StorageScrub(StorageScrubParams),
+    StorageDestroyPool(StorageDestroyPoolParams),
+    StorageWipeDevice(StorageWipeDeviceParams),
 }
 
 /// 白名单方法名（用于未知方法识别与审计）。
@@ -139,6 +152,14 @@ pub const KNOWN_METHODS: &[&str] = &[
     "get_network_info",
     "get_service_status",
     "check_dependencies",
+    "storage_list_devices",
+    "storage_create_pool",
+    "storage_import_pool",
+    "storage_mount",
+    "storage_unmount",
+    "storage_scrub",
+    "storage_destroy_pool",
+    "storage_wipe_device",
 ];
 
 impl RpcRequest {
@@ -152,6 +173,13 @@ impl RpcRequest {
                 target: params.target.clone(),
                 operation_digest: params.operation_digest.clone(),
             }),
+            Self::StorageCreatePool(params) => Some(params.ticket.clone()),
+            Self::StorageImportPool(params) => Some(params.ticket.clone()),
+            Self::StorageMount(params) => Some(params.ticket.clone()),
+            Self::StorageUnmount(params) => Some(params.ticket.clone()),
+            Self::StorageScrub(params) => Some(params.ticket.clone()),
+            Self::StorageDestroyPool(params) => Some(params.ticket.clone()),
+            Self::StorageWipeDevice(params) => Some(params.ticket.clone()),
             _ => None,
         }
     }
@@ -167,6 +195,14 @@ impl RpcRequest {
             Self::GetNetworkInfo(_) => "get_network_info",
             Self::GetServiceStatus(_) => "get_service_status",
             Self::CheckDependencies(_) => "check_dependencies",
+            Self::StorageListDevices(_) => "storage_list_devices",
+            Self::StorageCreatePool(_) => "storage_create_pool",
+            Self::StorageImportPool(_) => "storage_import_pool",
+            Self::StorageMount(_) => "storage_mount",
+            Self::StorageUnmount(_) => "storage_unmount",
+            Self::StorageScrub(_) => "storage_scrub",
+            Self::StorageDestroyPool(_) => "storage_destroy_pool",
+            Self::StorageWipeDevice(_) => "storage_wipe_device",
         }
     }
 }
@@ -273,6 +309,8 @@ pub enum RpcResult {
     NetworkInfo(NetworkInfo),
     ServiceStatus(ServiceStatusList),
     Dependencies(DependencyReport),
+    StorageDevices(StorageDeviceList),
+    StorageOperation(StorageOperationOutcome),
     Denied(Problem),
 }
 
@@ -592,6 +630,464 @@ pub struct DependencyReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub install_command: Option<String>,
     pub checked_at: DateTime<Utc>,
+}
+
+// ---------------------------------------------------------------------------
+// P2：存储（§4 / ADR-0013）
+//
+// 高危方法的共同约定：
+// * 参数里**必须**内嵌 [`TicketUse`]，Helper 先按参数独立重建计划、独立计算
+//   目标与摘要，再校验并消费票据；票据里的 target/digest 只是声明，不作为依据；
+// * 设备只接受稳定标识（[`StorageDeviceId`]），Helper 会独立重新扫描并重新
+//   做系统盘判定（§4.6 / §21.3）。
+// ---------------------------------------------------------------------------
+
+/// 设备稳定标识的种类，与 `StableIdKind::as_str()` 的线上值一致。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorageIdKind {
+    /// `/dev/disk/by-id/...`（WWN / 序列号 / 厂商型号）。
+    ById,
+    /// `/dev/disk/by-partuuid/...`。
+    PartUuid,
+    /// `/dev/disk/by-uuid/...`（文件系统 UUID）。
+    Uuid,
+}
+
+impl StorageIdKind {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ById => "by_id",
+            Self::PartUuid => "partuuid",
+            Self::Uuid => "uuid",
+        }
+    }
+
+    #[must_use]
+    pub fn directory(self) -> &'static str {
+        match self {
+            Self::ById => "/dev/disk/by-id",
+            Self::PartUuid => "/dev/disk/by-partuuid",
+            Self::Uuid => "/dev/disk/by-uuid",
+        }
+    }
+
+    /// 从线上字符串解析；未知值返回 `None`（由调用方转成校验错误）。
+    #[must_use]
+    pub fn from_arg(value: &str) -> Option<Self> {
+        match value.trim() {
+            "by_id" => Some(Self::ById),
+            "partuuid" => Some(Self::PartUuid),
+            "uuid" => Some(Self::Uuid),
+            _ => None,
+        }
+    }
+}
+
+/// 设备稳定标识（禁止把 `/dev/sdX` 作为授权目标，§21.3）。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StorageDeviceId {
+    pub kind: StorageIdKind,
+    pub value: String,
+}
+
+impl StorageDeviceId {
+    #[must_use]
+    pub fn new(kind: StorageIdKind, value: impl Into<String>) -> Self {
+        Self {
+            kind,
+            value: value.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn by_id(value: impl Into<String>) -> Self {
+        Self::new(StorageIdKind::ById, value)
+    }
+
+    /// 稳定标识的绝对路径；`value` 是否合法由调用方（storage / Helper）校验。
+    #[must_use]
+    pub fn as_path(&self) -> String {
+        format!("{}/{}", self.kind.directory(), self.value)
+    }
+
+    /// 从完整路径（`/dev/disk/by-id/...`）解析；也接受裸的 by-id 值。
+    ///
+    /// API 里的 `stable_id` 就是完整路径，Core 用它反推出 (kind, value) 后再进 RPC。
+    #[must_use]
+    pub fn from_path(value: &str) -> Option<Self> {
+        let value = value.trim();
+        for (prefix, kind) in [
+            ("/dev/disk/by-id/", StorageIdKind::ById),
+            ("/dev/disk/by-partuuid/", StorageIdKind::PartUuid),
+            ("/dev/disk/by-uuid/", StorageIdKind::Uuid),
+        ] {
+            if let Some(rest) = value.strip_prefix(prefix) {
+                if rest.is_empty() || rest.contains('/') {
+                    return None;
+                }
+                return Some(Self::new(kind, rest));
+            }
+        }
+        // 裸值只在没有 `/` 时按 by-id 处理（CLI 的 `--device ata-...` 写法）；
+        // 但 `/dev/sda` 的内核名部分必须拒绝（§21.3：禁止用内核名做授权目标）。
+        if value.is_empty()
+            || value.contains('/')
+            || value.starts_with('/')
+            || looks_like_kernel_name(value)
+        {
+            return None;
+        }
+        Some(Self::by_id(value))
+    }
+
+    /// 基本形态校验：非空、不含 `/` 与空白（防止拼出越界路径或参数注入）。
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        let value = self.value.trim();
+        !value.is_empty() && !value.contains('/') && !value.chars().any(char::is_whitespace)
+    }
+}
+
+/// 第一阶段支持的文件系统（§4.1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageFilesystem {
+    Ext4,
+    Btrfs,
+}
+
+impl StorageFilesystem {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Btrfs => "btrfs",
+        }
+    }
+
+    #[must_use]
+    pub fn from_arg(value: &str) -> Option<Self> {
+        match value.trim() {
+            "ext4" => Some(Self::Ext4),
+            "btrfs" => Some(Self::Btrfs),
+            _ => None,
+        }
+    }
+}
+
+/// `storage_list_devices` 参数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StorageListDevicesParams {
+    /// 是否读取 SMART（默认 `true`；关闭后只返回 sysfs 信息，更快）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_smart: Option<bool>,
+}
+
+/// SMART 摘要（对 UI 只暴露少数跨设备有意义的指标）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageSmartInfo {
+    /// `passed` / `failed` / `unknown`。
+    pub health: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_celsius: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub power_on_hours: Option<u64>,
+    /// 读取失败/不支持时的说明，不放原始 JSON。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+impl StorageSmartInfo {
+    #[must_use]
+    pub fn unknown(message: impl Into<String>) -> Self {
+        Self {
+            health: "unknown".to_owned(),
+            temperature_celsius: None,
+            power_on_hours: None,
+            message: Some(message.into()),
+        }
+    }
+}
+
+/// 一块设备（整盘）的只读视图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDeviceInfo {
+    /// 展示用主键：优先稳定标识值，否则内核名。
+    pub id: String,
+    /// `/dev/sda` 等设备节点（**仅供展示**，不能作为授权目标）。
+    pub path: String,
+    /// 内核名（`sda` / `nvme0n1`）。
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    pub size_bytes: u64,
+    /// `disk` / `virtual` / `loop` / `optical`。
+    pub kind: String,
+    /// `sata` / `nvme` / `usb` / `virtio` / `scsi` / `mmc` / `unknown`。
+    pub transport: String,
+    /// 稳定标识的**完整路径**（`/dev/disk/by-id/...`），直接用作授权目标。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_id: Option<String>,
+    /// `by_id` / `partuuid` / `uuid`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_id_kind: Option<String>,
+    /// 设备（或它的分区）上现有的文件系统 UUID；导入时用它识别已有布局。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem_uuid: Option<String>,
+    pub smart: StorageSmartInfo,
+    /// 是否直接承载系统数据（硬锁）。
+    pub system_disk: bool,
+    /// 是否锁定（系统盘或可能含系统数据）。
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lock_reason: Option<String>,
+    pub mounted: bool,
+    /// 当前挂载的文件系统类型（未挂载时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<String>,
+    /// 占用者（挂载点或 DM/MD holders），便于解释"为什么不能用"。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_use_by: Option<String>,
+}
+
+/// `storage_list_devices` 结果；字段名与 `GET /api/v1/storage/devices` 一致。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDeviceList {
+    pub items: Vec<StorageDeviceInfo>,
+}
+
+/// 高危存储操作的执行报告。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageOperationOutcome {
+    /// 与 [`OperationKind::as_str`] 一致。
+    pub operation: String,
+    pub target: String,
+    pub plan_digest: String,
+    pub steps: Vec<StorageStepReport>,
+    /// 创建/导入后探测到的文件系统 UUID（探测失败为 `None`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// 单步执行结果（已截断，可直接进审计）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageStepReport {
+    pub index: usize,
+    pub program: String,
+    /// 用于审计的命令行（含引号转义，不含密码）。
+    pub command: String,
+    /// `success` / `failed` / `skipped`。
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tail: Option<String>,
+    pub duration_ms: u64,
+}
+
+// ---------------------------------------------------------------------------
+// 存储计划的授权目标（Core 与 Helper 必须用同一套规则）
+//
+// 创建/导入池用显示名（`pool/<name>`）；对已登记池的操作使用文件系统 UUID
+// （`pool/<fs_uuid>`），改名不会让票据失效；清空设备用稳定路径本身。
+// ---------------------------------------------------------------------------
+
+/// 新建/导入计划的目标。
+#[must_use]
+pub fn storage_pool_target(name: &str) -> String {
+    format!("pool/{}", name.trim())
+}
+
+/// 已登记存储池操作的授权目标（挂载 / 卸载 / scrub / 销毁 / 删除记录）。
+///
+/// 使用 ovoNAS 自己的池标识（UUID），与 CLI 的 `reauth <op> <pool-id>` 约定一致；
+/// 池改名不会让票据失效，也不会与 `pool/<name>` 形式的创建目标混淆。
+#[must_use]
+pub fn storage_pool_id_target(pool_id: &str) -> String {
+    pool_id.trim().to_owned()
+}
+
+/// 池级动作的规范化计划：`{"action": "<op>", "pool_id": "<uuid>"}`。
+///
+/// 计划里只有"哪个池、做什么"，因为执行参数（挂载点、成员设备）由 Core 从池记录
+/// 派生；Helper 仍会独立重扫设备并重新判定。
+#[must_use]
+pub fn storage_pool_action_plan(pool_id: &str, action: &str) -> serde_json::Value {
+    serde_json::json!({ "action": action, "pool_id": pool_id.trim() })
+}
+
+/// 销毁文件系统的规范化计划（多带一个 `name`，便于审计与人工核对）。
+#[must_use]
+pub fn storage_pool_destroy_plan(pool_id: &str, name: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": OperationKind::StoragePoolDestroy.as_str(),
+        "name": name.trim(),
+        "pool_id": pool_id.trim(),
+    })
+}
+
+/// 磁盘清空的规范化计划；`level` 原样保留（`signatures` / `full-zero` 都是合法输入）。
+#[must_use]
+pub fn storage_wipe_plan(stable_id: &str, level: &str) -> serde_json::Value {
+    serde_json::json!({ "level": level.trim(), "stable_id": stable_id.trim() })
+}
+
+/// 池级动作的授权摘要（Core 与 Helper 必须调用同一个函数，避免规则漂移）。
+#[must_use]
+pub fn storage_pool_action_digest(op: OperationKind, pool_id: &str) -> String {
+    operation_digest(
+        op,
+        &storage_pool_id_target(pool_id),
+        &storage_pool_action_plan(pool_id, op.as_str()),
+    )
+}
+
+/// 销毁文件系统的授权摘要。
+#[must_use]
+pub fn storage_pool_destroy_digest(pool_id: &str, name: &str) -> String {
+    operation_digest(
+        OperationKind::StoragePoolDestroy,
+        &storage_pool_id_target(pool_id),
+        &storage_pool_destroy_plan(pool_id, name),
+    )
+}
+
+/// 磁盘清空的授权摘要。
+#[must_use]
+pub fn storage_wipe_digest(stable_id: &str, level: &str) -> String {
+    operation_digest(
+        OperationKind::DiskWipe,
+        stable_id.trim(),
+        &storage_wipe_plan(stable_id, level),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// 存储 RPC 参数
+// ---------------------------------------------------------------------------
+
+/// 创建设备池：`storage_create_pool`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageCreatePoolParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub name: String,
+    pub filesystem: StorageFilesystem,
+    #[serde(default)]
+    pub devices: Vec<StorageDeviceId>,
+    pub mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_profile: Option<String>,
+}
+
+/// 显式导入已有文件系统：`storage_import_pool`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageImportPoolParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub name: String,
+    pub filesystem: StorageFilesystem,
+    /// 已有文件系统的 UUID（导入后的稳定标识）。
+    pub fs_uuid: String,
+    #[serde(default)]
+    pub devices: Vec<StorageDeviceId>,
+    pub mount_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata_profile: Option<String>,
+}
+
+/// 挂载已登记的存储池：`storage_mount`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageMountParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    /// ovoNAS 的池标识；授权目标与摘要都绑在它上面（与 CLI 约定一致）。
+    pub pool_id: String,
+    pub filesystem: StorageFilesystem,
+    pub fs_uuid: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub devices: Vec<StorageDeviceId>,
+}
+
+/// 卸载：`storage_unmount`（不销毁文件系统、不删除记录）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageUnmountParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub pool_id: String,
+    pub pool_name: String,
+    pub fs_uuid: String,
+    pub mount_path: String,
+}
+
+/// Btrfs scrub：`storage_scrub`（票据类型复用 `storage.filesystem.check`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageScrubParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub pool_id: String,
+    pub fs_uuid: String,
+    pub mount_path: String,
+}
+
+/// 销毁文件系统：`storage_destroy_pool`（不等于删除管理记录）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageDestroyPoolParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    /// ovoNAS 的池标识（必须与 Core 记录一致，进入计划摘要）。
+    pub pool_id: String,
+    pub name: String,
+    pub filesystem: StorageFilesystem,
+    pub fs_uuid: String,
+    #[serde(default)]
+    pub devices: Vec<StorageDeviceId>,
+    pub mount_path: String,
+}
+
+/// 磁盘清空：`storage_wipe_device`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageWipeDeviceParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub device: StorageDeviceId,
+    /// `signatures` / `full_zero`（`full-zero` 也接受；原样进入摘要）。
+    pub level: String,
+}
+
+/// 是否是内核设备名（`sda` / `sdb1` / `nvme0n1` / `dm-0` / `loop0`）。
+///
+/// 只用于拒绝裸值；带 `/dev/disk/by-*` 前缀的稳定路径不受影响。
+fn looks_like_kernel_name(value: &str) -> bool {
+    // `nvme0n1` / `mmcblk0` 是内核名；`nvme-<型号>` / `mmc-<型号>` 是 by-id 链接名。
+    if let Some(rest) = value.strip_prefix("nvme") {
+        return rest.starts_with(|ch: char| ch.is_ascii_digit());
+    }
+    if let Some(rest) = value.strip_prefix("mmcblk") {
+        return rest.chars().all(|ch| ch.is_ascii_digit());
+    }
+    if value.starts_with("dm-") || value.starts_with("loop") {
+        return true;
+    }
+    for prefix in ["sd", "hd", "vd", "xvd"] {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            return !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_alphanumeric());
+        }
+    }
+    false
 }
 
 /// 操作摘要的规范化规则（ADR-0002：票据绑定"操作摘要"）。
@@ -1038,7 +1534,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 8);
+        assert_eq!(KNOWN_METHODS.len(), 16);
     }
 
     #[test]
@@ -1055,6 +1551,400 @@ mod p1_tests {
                 "user:7",
                 &serde_json::json!({ "username": "alice", "user_id": 7 })
             )
+        );
+    }
+}
+
+#[cfg(test)]
+mod storage_rpc_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ticket_use(op: OperationKind, target: &str, digest: &str) -> TicketUse {
+        TicketUse {
+            token: TicketToken::new("token"),
+            op,
+            target: target.to_owned(),
+            operation_digest: digest.to_owned(),
+        }
+    }
+
+    fn create_params() -> StorageCreatePoolParams {
+        StorageCreatePoolParams {
+            ticket: ticket_use(OperationKind::StoragePoolCreate, "pool/media", "digest"),
+            name: "media".to_owned(),
+            filesystem: StorageFilesystem::Btrfs,
+            devices: vec![
+                StorageDeviceId::by_id("ata-a"),
+                StorageDeviceId::by_id("ata-b"),
+            ],
+            mount_path: "/mnt/media".to_owned(),
+            data_profile: Some("raid1".to_owned()),
+            metadata_profile: Some("raid1".to_owned()),
+        }
+    }
+
+    #[test]
+    fn device_ids_round_trip_and_map_to_stable_paths() {
+        let id = StorageDeviceId::by_id("ata-WDC_WD40EFRX");
+        assert_eq!(id.as_path(), "/dev/disk/by-id/ata-WDC_WD40EFRX");
+        assert_eq!(id.kind.as_str(), "by_id");
+        assert_eq!(
+            StorageDeviceId::new(StorageIdKind::PartUuid, "0123abcd").as_path(),
+            "/dev/disk/by-partuuid/0123abcd"
+        );
+        assert_eq!(
+            StorageDeviceId::new(StorageIdKind::Uuid, "11111111").as_path(),
+            "/dev/disk/by-uuid/11111111"
+        );
+        assert!(id.is_well_formed());
+        assert!(!StorageDeviceId::by_id("ata/../etc").is_well_formed());
+        assert!(!StorageDeviceId::by_id(" ").is_well_formed());
+        assert_eq!(StorageIdKind::from_arg("by_id"), Some(StorageIdKind::ById));
+        assert_eq!(StorageIdKind::from_arg("sda"), None);
+
+        let json = serde_json::to_string(&id).expect("serialize");
+        assert_eq!(json, r#"{"kind":"by_id","value":"ata-WDC_WD40EFRX"}"#);
+        let back: StorageDeviceId = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, id);
+    }
+
+    #[test]
+    fn device_ids_parse_from_stable_paths() {
+        assert_eq!(
+            StorageDeviceId::from_path("/dev/disk/by-id/ata-demo"),
+            Some(StorageDeviceId::by_id("ata-demo"))
+        );
+        assert_eq!(
+            StorageDeviceId::from_path("/dev/disk/by-partuuid/0123"),
+            Some(StorageDeviceId::new(StorageIdKind::PartUuid, "0123"))
+        );
+        assert_eq!(
+            StorageDeviceId::from_path("/dev/disk/by-uuid/1111"),
+            Some(StorageDeviceId::new(StorageIdKind::Uuid, "1111"))
+        );
+        // CLI 的裸 by-id 写法。
+        assert_eq!(
+            StorageDeviceId::from_path("ata-demo"),
+            Some(StorageDeviceId::by_id("ata-demo"))
+        );
+        // 内核名与越界路径一律拒绝（裸值也拒绝内核名）。
+        assert_eq!(StorageDeviceId::from_path("/dev/sda"), None);
+        assert_eq!(StorageDeviceId::from_path("sda"), None);
+        assert_eq!(StorageDeviceId::from_path("sdb1"), None);
+        assert_eq!(StorageDeviceId::from_path("nvme0n1"), None);
+        assert_eq!(StorageDeviceId::from_path("dm-0"), None);
+        // 但 by-id 前缀的裸值（CLI 写法）仍然接受。
+        assert_eq!(
+            StorageDeviceId::from_path("nvme-eui.0025"),
+            Some(StorageDeviceId::by_id("nvme-eui.0025"))
+        );
+        assert_eq!(StorageDeviceId::from_path("/dev/disk/by-id/"), None);
+        assert_eq!(StorageDeviceId::from_path(""), None);
+        assert_eq!(StorageDeviceId::from_path("/etc/passwd"), None);
+    }
+
+    #[test]
+    fn filesystem_parsing_is_explicit() {
+        assert_eq!(
+            StorageFilesystem::from_arg("btrfs"),
+            Some(StorageFilesystem::Btrfs)
+        );
+        assert_eq!(StorageFilesystem::from_arg("xfs"), None);
+        assert_eq!(StorageFilesystem::Ext4.as_str(), "ext4");
+    }
+
+    #[test]
+    fn storage_create_pool_round_trips_with_ticket() {
+        let request = Request::new(RpcRequest::StorageCreatePool(create_params()));
+        let bytes = serde_json::to_vec(&request).expect("serialize");
+        // 票据字段被扁平化到 params 里，Helper 可以直接取到。
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("decode");
+        assert_eq!(value["method"], "storage_create_pool");
+        assert_eq!(value["params"]["token"], "token");
+        assert_eq!(value["params"]["op"], "storage_pool_create");
+        assert_eq!(value["params"]["target"], "pool/media");
+
+        let decoded = Request::decode(&bytes).expect("decode");
+        assert_eq!(decoded.body.method(), "storage_create_pool");
+        let usage = decoded.body.ticket_use().expect("高危方法必须带票据");
+        assert_eq!(usage.op, OperationKind::StoragePoolCreate);
+        assert_eq!(usage.target, "pool/media");
+        match decoded.body {
+            RpcRequest::StorageCreatePool(params) => {
+                assert_eq!(params.devices.len(), 2);
+                assert_eq!(params.data_profile.as_deref(), Some("raid1"));
+            }
+            other => panic!("期望 StorageCreatePool，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn import_operation_has_its_own_kind_and_string() {
+        assert_eq!(
+            OperationKind::StoragePoolImport.as_str(),
+            "storage.pool.import"
+        );
+        // serde 名（snake_case）与 dotted 名都要稳定：CLI 两种写法都能解析。
+        let serde_name = serde_json::to_string(&OperationKind::StoragePoolImport).expect("json");
+        assert_eq!(serde_name, r#""storage_pool_import""#);
+
+        let request = Request::new(RpcRequest::StorageImportPool(StorageImportPoolParams {
+            ticket: ticket_use(OperationKind::StoragePoolImport, "pool/old", "digest"),
+            name: "old".to_owned(),
+            filesystem: StorageFilesystem::Ext4,
+            fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+            devices: vec![StorageDeviceId::by_id("ata-a")],
+            mount_path: "/mnt/old".to_owned(),
+            data_profile: None,
+            metadata_profile: None,
+        }));
+        let decoded =
+            Request::decode(&serde_json::to_vec(&request).expect("serialize")).expect("decode");
+        assert_eq!(decoded.body.method(), "storage_import_pool");
+        assert_eq!(
+            decoded.body.ticket_use().map(|usage| usage.op),
+            Some(OperationKind::StoragePoolImport)
+        );
+    }
+
+    #[test]
+    fn every_high_risk_storage_method_exposes_a_ticket() {
+        let requested = ticket_use(OperationKind::Mount, "pool/uuid", "digest");
+        let requests = vec![
+            Request::new(RpcRequest::StorageCreatePool(create_params())),
+            Request::new(RpcRequest::StorageImportPool(StorageImportPoolParams {
+                ticket: ticket_use(OperationKind::StoragePoolImport, "pool/old", "digest"),
+                name: "old".to_owned(),
+                filesystem: StorageFilesystem::Ext4,
+                fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+                devices: vec![StorageDeviceId::by_id("ata-a")],
+                mount_path: "/mnt/old".to_owned(),
+                data_profile: None,
+                metadata_profile: None,
+            })),
+            Request::new(RpcRequest::StorageMount(StorageMountParams {
+                ticket: requested.clone(),
+                pool_id: "22222222-2222-3333-4444-555555555555".to_owned(),
+                filesystem: StorageFilesystem::Btrfs,
+                fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+                mount_path: "/mnt/media".to_owned(),
+                devices: vec![StorageDeviceId::by_id("ata-a")],
+            })),
+            Request::new(RpcRequest::StorageUnmount(StorageUnmountParams {
+                ticket: ticket_use(OperationKind::Unmount, "pool/uuid", "digest"),
+                pool_id: "22222222-2222-3333-4444-555555555555".to_owned(),
+                pool_name: "media".to_owned(),
+                fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+                mount_path: "/mnt/media".to_owned(),
+            })),
+            Request::new(RpcRequest::StorageScrub(StorageScrubParams {
+                ticket: ticket_use(OperationKind::FilesystemCheck, "pool/uuid", "digest"),
+                pool_id: "22222222-2222-3333-4444-555555555555".to_owned(),
+                fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+                mount_path: "/mnt/media".to_owned(),
+            })),
+            Request::new(RpcRequest::StorageDestroyPool(StorageDestroyPoolParams {
+                ticket: ticket_use(OperationKind::StoragePoolDestroy, "pool/uuid", "digest"),
+                pool_id: "22222222-2222-3333-4444-555555555555".to_owned(),
+                name: "media".to_owned(),
+                filesystem: StorageFilesystem::Btrfs,
+                fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
+                devices: vec![StorageDeviceId::by_id("ata-a")],
+                mount_path: "/mnt/media".to_owned(),
+            })),
+            Request::new(RpcRequest::StorageWipeDevice(StorageWipeDeviceParams {
+                ticket: ticket_use(OperationKind::DiskWipe, "/dev/disk/by-id/ata-a", "digest"),
+                device: StorageDeviceId::by_id("ata-a"),
+                level: "signatures".to_owned(),
+            })),
+        ];
+
+        for request in requests {
+            let method = request.body.method();
+            assert!(KNOWN_METHODS.contains(&method), "{method} 未登记");
+            assert!(request.body.ticket_use().is_some(), "{method} 必须携带票据");
+            // 序列化 → 反序列化 → 方法名保持不变（防止 flatten 破坏 tagged enum）。
+            let bytes = serde_json::to_vec(&request).expect("serialize");
+            let decoded = Request::decode(&bytes).expect("decode");
+            assert_eq!(decoded.body.method(), method);
+        }
+
+        // 只读方法不需要票据。
+        let list = Request::new(RpcRequest::StorageListDevices(
+            StorageListDevicesParams::default(),
+        ));
+        assert!(list.body.ticket_use().is_none());
+        assert_eq!(list.body.method(), "storage_list_devices");
+    }
+
+    #[test]
+    fn storage_result_payloads_round_trip() {
+        let list = StorageDeviceList {
+            items: vec![StorageDeviceInfo {
+                id: "ata-a".to_owned(),
+                path: "/dev/sda".to_owned(),
+                name: "sda".to_owned(),
+                model: Some("Demo".to_owned()),
+                serial: Some("SN1".to_owned()),
+                vendor: None,
+                size_bytes: 1_000,
+                kind: "disk".to_owned(),
+                transport: "sata".to_owned(),
+                stable_id: Some("/dev/disk/by-id/ata-a".to_owned()),
+                stable_id_kind: Some("by_id".to_owned()),
+                filesystem_uuid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+                smart: StorageSmartInfo {
+                    health: "passed".to_owned(),
+                    temperature_celsius: Some(31),
+                    power_on_hours: Some(12),
+                    message: None,
+                },
+                system_disk: false,
+                locked: false,
+                lock_reason: None,
+                mounted: false,
+                filesystem: None,
+                in_use_by: None,
+            }],
+        };
+        let id = RequestId::new();
+        let response = Response::ok(id, RpcResult::StorageDevices(list.clone()));
+        let round_trip: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).expect("serialize"))
+                .expect("decode");
+        match round_trip.result {
+            RpcResult::StorageDevices(value) => assert_eq!(value, list),
+            other => panic!("期望 StorageDevices，实际 {other:?}"),
+        }
+
+        let outcome = StorageOperationOutcome {
+            operation: OperationKind::StoragePoolCreate.as_str().to_owned(),
+            target: storage_pool_target("media"),
+            plan_digest: "abc".to_owned(),
+            steps: vec![StorageStepReport {
+                index: 0,
+                program: "mkfs.btrfs".to_owned(),
+                command: "mkfs.btrfs -f /dev/disk/by-id/ata-a".to_owned(),
+                status: "success".to_owned(),
+                exit_code: Some(0),
+                output_tail: None,
+                duration_ms: 3,
+            }],
+            fs_uuid: Some("11111111-2222-3333-4444-555555555555".to_owned()),
+            message: None,
+        };
+        let response = Response::ok(id, RpcResult::StorageOperation(outcome.clone()));
+        let round_trip: Response =
+            serde_json::from_slice(&serde_json::to_vec(&response).expect("serialize"))
+                .expect("decode");
+        match round_trip.result {
+            RpcResult::StorageOperation(value) => assert_eq!(value, outcome),
+            other => panic!("期望 StorageOperation，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn create_target_and_digest_are_stable_and_key_order_independent() {
+        assert_eq!(storage_pool_target(" media "), "pool/media");
+        let plan = json!({"kind": "create_pool", "name": "media"});
+        let base = operation_digest(
+            OperationKind::StoragePoolCreate,
+            &storage_pool_target("media"),
+            &plan,
+        );
+        assert_ne!(
+            base,
+            operation_digest(
+                OperationKind::StoragePoolCreate,
+                &storage_pool_target("other"),
+                &plan
+            )
+        );
+        assert_eq!(
+            base,
+            operation_digest(
+                OperationKind::StoragePoolCreate,
+                "pool/media",
+                &json!({"name": "media", "kind": "create_pool"})
+            ),
+            "键顺序不应影响摘要"
+        );
+    }
+
+    #[test]
+    fn pool_action_digests_match_the_cli_formula() {
+        let pool_id = "22222222-2222-3333-4444-555555555555";
+        assert_eq!(storage_pool_id_target(&format!(" {pool_id} ")), pool_id);
+
+        // CLI：reauth storage.mount <pool-id> --plan '{"pool_id":..,"action":"storage.mount"}'
+        assert_eq!(
+            storage_pool_action_digest(OperationKind::Mount, pool_id),
+            operation_digest(
+                OperationKind::Mount,
+                pool_id,
+                &json!({ "pool_id": pool_id, "action": "storage.mount" })
+            )
+        );
+        assert_eq!(
+            storage_pool_action_digest(OperationKind::Unmount, pool_id),
+            operation_digest(
+                OperationKind::Unmount,
+                pool_id,
+                &json!({ "pool_id": pool_id, "action": "storage.unmount" })
+            )
+        );
+        assert_eq!(
+            storage_pool_action_digest(OperationKind::FilesystemCheck, pool_id),
+            operation_digest(
+                OperationKind::FilesystemCheck,
+                pool_id,
+                &json!({ "pool_id": pool_id, "action": "storage.filesystem.check" })
+            )
+        );
+        assert_eq!(
+            storage_pool_action_digest(OperationKind::StoragePoolDelete, pool_id),
+            operation_digest(
+                OperationKind::StoragePoolDelete,
+                pool_id,
+                &json!({ "pool_id": pool_id, "action": "storage.pool.delete" })
+            )
+        );
+
+        // 三个动作的摘要互不相同：卸载不能当销毁用。
+        assert_ne!(
+            storage_pool_action_digest(OperationKind::Unmount, pool_id),
+            storage_pool_destroy_digest(pool_id, "media")
+        );
+        assert_eq!(
+            storage_pool_destroy_digest(pool_id, "media"),
+            operation_digest(
+                OperationKind::StoragePoolDestroy,
+                pool_id,
+                &json!({
+                    "pool_id": pool_id,
+                    "name": "media",
+                    "action": "storage.pool.destroy"
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn wipe_digest_matches_the_cli_formula_and_keeps_the_raw_level() {
+        let stable_id = "/dev/disk/by-id/ata-a";
+        assert_eq!(
+            storage_wipe_digest(stable_id, "full-zero"),
+            operation_digest(
+                OperationKind::DiskWipe,
+                stable_id,
+                &json!({ "stable_id": stable_id, "level": "full-zero" })
+            )
+        );
+        // 两种拼写是不同的授权（原样进入摘要），Helper 用收到的原文重算。
+        assert_ne!(
+            storage_wipe_digest(stable_id, "full-zero"),
+            storage_wipe_digest(stable_id, "full_zero")
         );
     }
 }
