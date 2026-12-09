@@ -249,9 +249,7 @@ impl Config {
             ));
         }
         if !self.database.path.is_absolute() {
-            return Err(Error::Config(
-                "database.path 必须是绝对路径".to_owned(),
-            ));
+            return Err(Error::Config("database.path 必须是绝对路径".to_owned()));
         }
         if !self.storage.pool_root.is_absolute() {
             return Err(Error::Config(
