@@ -33,7 +33,11 @@ pub enum OperationKind {
     AppUninstall,
     ConfigRestore,
     FilePurge,
+    UserCreate,
     UserDelete,
+    GroupCreate,
+    GroupDelete,
+    RuntimeInstall,
 }
 
 impl OperationKind {
@@ -55,7 +59,11 @@ impl OperationKind {
             Self::AppUninstall => "app.uninstall",
             Self::ConfigRestore => "config.restore",
             Self::FilePurge => "file.purge",
+            Self::UserCreate => "user.create",
             Self::UserDelete => "user.delete",
+            Self::GroupCreate => "group.create",
+            Self::GroupDelete => "group.delete",
+            Self::RuntimeInstall => "runtime.install",
         }
     }
 }
