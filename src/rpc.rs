@@ -347,7 +347,6 @@ pub struct TicketAccepted {
     pub ticket: Ticket,
 }
 
-
 /// 操作摘要的规范化规则（ADR-0002：票据绑定"操作摘要"）。
 ///
 /// 摘要必须由 **Core 与 Helper 用同一套规则**独立计算，否则票据永远对不上：
@@ -391,7 +390,10 @@ pub fn canonical_json(value: &serde_json::Value) -> String {
             keys.sort_unstable();
             let inner: Vec<String> = keys
                 .into_iter()
-                .filter_map(|key| map.get(key).map(|value| format!("{}:{}", string_literal(key), canonical_json(value))))
+                .filter_map(|key| {
+                    map.get(key)
+                        .map(|value| format!("{}:{}", string_literal(key), canonical_json(value)))
+                })
                 .collect();
             format!("{{{}}}", inner.join(","))
         }
@@ -507,18 +509,25 @@ mod digest_tests {
         let left = json!({"b": 1, "a": {"y": [2, 3], "x": "值"}});
         let right = json!({"a": {"x": "值", "y": [2, 3]}, "b": 1});
         assert_eq!(canonical_json(&left), canonical_json(&right));
-        assert_eq!(
-            canonical_json(&left),
-            r#"{"a":{"x":"值","y":[2,3]},"b":1}"#
-        );
+        assert_eq!(canonical_json(&left), r#"{"a":{"x":"值","y":[2,3]},"b":1}"#);
     }
 
     #[test]
     fn digest_is_stable_across_key_order() {
-        let plan_a = json!({"mount": "/srv/data", "fs": "btrfs", "devices": ["by-id/a", "by-id/b"]});
-        let plan_b = json!({"devices": ["by-id/a", "by-id/b"], "fs": "btrfs", "mount": "/srv/data"});
-        let a = operation_digest(OperationKind::StoragePoolCreate, "/dev/disk/by-id/ata-x", &plan_a);
-        let b = operation_digest(OperationKind::StoragePoolCreate, "/dev/disk/by-id/ata-x", &plan_b);
+        let plan_a =
+            json!({"mount": "/srv/data", "fs": "btrfs", "devices": ["by-id/a", "by-id/b"]});
+        let plan_b =
+            json!({"devices": ["by-id/a", "by-id/b"], "fs": "btrfs", "mount": "/srv/data"});
+        let a = operation_digest(
+            OperationKind::StoragePoolCreate,
+            "/dev/disk/by-id/ata-x",
+            &plan_a,
+        );
+        let b = operation_digest(
+            OperationKind::StoragePoolCreate,
+            "/dev/disk/by-id/ata-x",
+            &plan_b,
+        );
         assert_eq!(a, b);
         assert_eq!(a.len(), 64);
         assert!(a.chars().all(|ch| ch.is_ascii_hexdigit()));
@@ -528,9 +537,18 @@ mod digest_tests {
     fn digest_binds_operation_target_and_plan() {
         let plan = json!({"fs": "ext4"});
         let base = operation_digest(OperationKind::DiskWipe, "/dev/disk/by-id/ata-x", &plan);
-        let other_target = operation_digest(OperationKind::DiskWipe, "/dev/disk/by-id/ata-y", &plan);
-        let other_op = operation_digest(OperationKind::FilesystemCheck, "/dev/disk/by-id/ata-x", &plan);
-        let other_plan = operation_digest(OperationKind::DiskWipe, "/dev/disk/by-id/ata-x", &json!({"fs": "btrfs"}));
+        let other_target =
+            operation_digest(OperationKind::DiskWipe, "/dev/disk/by-id/ata-y", &plan);
+        let other_op = operation_digest(
+            OperationKind::FilesystemCheck,
+            "/dev/disk/by-id/ata-x",
+            &plan,
+        );
+        let other_plan = operation_digest(
+            OperationKind::DiskWipe,
+            "/dev/disk/by-id/ata-x",
+            &json!({"fs": "btrfs"}),
+        );
         assert_ne!(base, other_target);
         assert_ne!(base, other_op);
         assert_ne!(base, other_plan);
