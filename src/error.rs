@@ -64,6 +64,18 @@ pub mod codes {
 
     // 设置（P1）
     pub const SETTINGS_UNSUPPORTED_KEY: &str = "settings.unsupported_key";
+
+    // ---- P3 文件（ADR-0003 / ADR-0011）----
+    /// 路径越界、包含 `..`、绝对路径或非法组件。
+    pub const FILE_PATH_INVALID: &str = "file.path_invalid";
+    /// 目标不存在。
+    pub const FILE_NOT_FOUND: &str = "file.not_found";
+    /// 当前 ovoNAS 用户未映射宿主机 UID/GID。
+    pub const FILE_IDENTITY_UNMAPPED: &str = "file.identity_unmapped";
+    /// 目标已存在且未允许覆盖。
+    pub const FILE_CONFLICT: &str = "file.conflict";
+    /// 底层 I/O 失败。
+    pub const FILE_IO_ERROR: &str = "file.io_error";
 }
 
 /// 面向客户端的结构化错误。

@@ -64,6 +64,10 @@ pub enum Permission {
     ConfigEdit,
     /// 查看审计日志。
     AuditView,
+    /// 浏览 / 下载自己可访问的文件。
+    FileRead,
+    /// 上传 / 新建 / 删除文件（删除还需要一次性票据）。
+    FileWrite,
 }
 
 /// 权限判定结果。
@@ -124,6 +128,14 @@ pub fn allows(role: Role, permission: Permission) -> Scope {
         P::AuditView => match role {
             R::Administrator | R::Operator => Allow,
             R::User | R::ReadOnly => Deny,
+        },
+
+        // 文件权限最终由 Helper 以目标 UID/GID 判定；这里只做角色级门禁：
+        // 只读角色不能写入，但仍可浏览自己有权限的目录。
+        P::FileRead => Allow,
+        P::FileWrite => match role {
+            R::Administrator | R::Operator | R::User => Allow,
+            R::ReadOnly => Deny,
         },
     }
 }

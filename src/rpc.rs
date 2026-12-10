@@ -34,6 +34,9 @@ pub enum OperationKind {
     AppUpdate,
     AppUninstall,
     ConfigRestore,
+    /// 删除文件或目录（移入回收站，高危：误删后仍需恢复路径）。
+    FileDelete,
+    /// 永久删除（清空回收站 / 单条永久删除），比 [`Self::FileDelete`] 更高危。
     FilePurge,
     UserCreate,
     UserDelete,
@@ -61,6 +64,7 @@ impl OperationKind {
             Self::AppUpdate => "app.update",
             Self::AppUninstall => "app.uninstall",
             Self::ConfigRestore => "config.restore",
+            Self::FileDelete => "file.delete",
             Self::FilePurge => "file.purge",
             Self::UserCreate => "user.create",
             Self::UserDelete => "user.delete",
@@ -140,6 +144,18 @@ pub enum RpcRequest {
     StorageScrub(StorageScrubParams),
     StorageDestroyPool(StorageDestroyPoolParams),
     StorageWipeDevice(StorageWipeDeviceParams),
+    // ---- P3 文件：全部经 Helper，以目标 UID/GID 执行（ADR-0003）----
+    FileList(FileListParams),
+    FileStat(FileStatParams),
+    FileMkdir(FileMkdirParams),
+    FileDelete(FileDeleteParams),
+    FileWriteOpen(FileWriteOpenParams),
+    FileWriteChunk(FileWriteChunkParams),
+    FileWriteClose(FileWriteCloseParams),
+    FileWriteAbort(FileWriteAbortParams),
+    FileReadOpen(FileReadOpenParams),
+    FileReadChunk(FileReadChunkParams),
+    FileReadClose(FileReadCloseParams),
 }
 
 /// 白名单方法名（用于未知方法识别与审计）。
@@ -160,6 +176,17 @@ pub const KNOWN_METHODS: &[&str] = &[
     "storage_scrub",
     "storage_destroy_pool",
     "storage_wipe_device",
+    "file_list",
+    "file_stat",
+    "file_mkdir",
+    "file_delete",
+    "file_write_open",
+    "file_write_chunk",
+    "file_write_close",
+    "file_write_abort",
+    "file_read_open",
+    "file_read_chunk",
+    "file_read_close",
 ];
 
 impl RpcRequest {
@@ -180,6 +207,7 @@ impl RpcRequest {
             Self::StorageScrub(params) => Some(params.ticket.clone()),
             Self::StorageDestroyPool(params) => Some(params.ticket.clone()),
             Self::StorageWipeDevice(params) => Some(params.ticket.clone()),
+            Self::FileDelete(params) => Some(params.ticket.clone()),
             _ => None,
         }
     }
@@ -203,6 +231,17 @@ impl RpcRequest {
             Self::StorageScrub(_) => "storage_scrub",
             Self::StorageDestroyPool(_) => "storage_destroy_pool",
             Self::StorageWipeDevice(_) => "storage_wipe_device",
+            Self::FileList(_) => "file_list",
+            Self::FileStat(_) => "file_stat",
+            Self::FileMkdir(_) => "file_mkdir",
+            Self::FileDelete(_) => "file_delete",
+            Self::FileWriteOpen(_) => "file_write_open",
+            Self::FileWriteChunk(_) => "file_write_chunk",
+            Self::FileWriteClose(_) => "file_write_close",
+            Self::FileWriteAbort(_) => "file_write_abort",
+            Self::FileReadOpen(_) => "file_read_open",
+            Self::FileReadChunk(_) => "file_read_chunk",
+            Self::FileReadClose(_) => "file_read_close",
         }
     }
 }
@@ -311,6 +350,7 @@ pub enum RpcResult {
     Dependencies(DependencyReport),
     StorageDevices(StorageDeviceList),
     StorageOperation(StorageOperationOutcome),
+    File(FileOperationResult),
     Denied(Problem),
 }
 
@@ -1068,6 +1108,247 @@ pub struct StorageWipeDeviceParams {
     pub level: String,
 }
 
+// ---------------------------------------------------------------------------
+// P3 文件访问（ADR-0003 / ADR-0011）
+//
+// 所有路径都是**相对存储池挂载点**的逻辑路径；Helper 重新校验挂载点、
+// 逐级 `openat(O_NOFOLLOW)` 并检查越界。Core 永远不直接访问用户数据。
+// ---------------------------------------------------------------------------
+
+/// 单个文件传输分块上限。帧上限 1 MiB，base64 后仍需留出 JSON 余量。
+pub const FILE_CHUNK_MAX: u32 = 512 * 1024;
+
+/// 以谁的身份执行文件操作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileIdentity {
+    pub uid: u32,
+    pub gid: u32,
+    /// 附加组（用于组权限判断）。
+    #[serde(default)]
+    pub groups: Vec<u32>,
+    /// 仅用于审计，不参与权限判断，也不进入操作摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+}
+
+/// 目录条目。`kind` 固定为 `file` / `directory` / `symlink` / `other`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub name: String,
+    pub kind: String,
+    pub size_bytes: u64,
+    pub modified_at: DateTime<Utc>,
+    /// `drwxr-xr-x` 形式。
+    pub permissions: String,
+    /// 原始 mode（含文件类型位）。
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    /// `(inode,size,mtime_ns)` 派生的弱校验值，用于覆盖冲突检测。
+    pub etag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    /// 相对路径；空字符串表示池根。
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub offset: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileListResult {
+    pub pool_id: String,
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+    pub total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<u32>,
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileStatParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMkdirParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    /// 父目录（相对路径，空字符串表示池根）。
+    pub parent: String,
+    /// 新目录名（单层，不能包含 `/`）。
+    pub name: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDeleteParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDeleteResult {
+    pub original_path: String,
+    /// 回收站内的相对路径（` .ovonas-trash/<uid>/<timestamp>-<name>` ）。
+    pub trashed_to: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteOpenParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    /// 新文件权限；默认 0o644。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteOpenResult {
+    pub session_id: String,
+    pub max_chunk: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteChunkParams {
+    pub session_id: String,
+    pub offset: u64,
+    /// base64 编码的文件内容。
+    pub data: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteChunkResult {
+    /// 本块实际写入字节数。
+    pub written: u64,
+    /// 会话累计写入字节数。
+    pub total: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteCloseParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileWriteAbortParams {
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadOpenParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadOpenResult {
+    pub session_id: String,
+    pub size: u64,
+    pub etag: String,
+    pub max_chunk: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadChunkParams {
+    pub session_id: String,
+    pub offset: u64,
+    pub len: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadChunkResult {
+    pub data: String,
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileReadCloseParams {
+    pub session_id: String,
+}
+
+/// 文件类 RPC 的结果集合（避免在 [`RpcResult`] 里堆 11 个同形变体）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum FileOperationResult {
+    Listing(FileListResult),
+    Entry(FileEntry),
+    Delete(FileDeleteResult),
+    WriteOpen(FileWriteOpenResult),
+    WriteChunk(FileWriteChunkResult),
+    WriteClose(FileEntry),
+    Aborted,
+    ReadOpen(FileReadOpenResult),
+    ReadChunk(FileReadChunkResult),
+    Closed,
+}
+
+/// 删除操作的授权目标：`<pool_id>:<path>`（与 CLI/Web 保持一致）。
+#[must_use]
+pub fn file_target(pool_id: &str, path: &str) -> String {
+    format!("{pool_id}:{path}")
+}
+
+/// 删除操作的规范化计划。
+#[must_use]
+pub fn file_delete_plan(pool_id: &str, path: &str) -> serde_json::Value {
+    serde_json::json!({ "pool": pool_id, "path": path })
+}
+
+/// 删除操作的摘要（Helper 会独立重算并比对）。
+#[must_use]
+pub fn file_delete_digest(pool_id: &str, path: &str) -> String {
+    operation_digest(
+        OperationKind::FileDelete,
+        &file_target(pool_id, path),
+        &file_delete_plan(pool_id, path),
+    )
+}
+
+/// base64 编码（文件分块传输）。
+#[must_use]
+pub fn encode_file_chunk(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// base64 解码；错误统一映射为校验错误，不回显底层细节。
+pub fn decode_file_chunk(text: &str) -> Result<Vec<u8>, Problem> {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD
+        .decode(text)
+        .map_err(|_| Problem::new(codes::VALIDATION, "文件分块不是合法的 base64"))
+}
+
 /// 是否是内核设备名（`sda` / `sdb1` / `nvme0n1` / `dm-0` / `loop0`）。
 ///
 /// 只用于拒绝裸值；带 `/dev/disk/by-*` 前缀的稳定路径不受影响。
@@ -1534,7 +1815,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 16);
+        assert_eq!(KNOWN_METHODS.len(), 27);
     }
 
     #[test]
