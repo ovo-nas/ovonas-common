@@ -134,6 +134,10 @@ pub enum RpcRequest {
     GetNetworkInfo(GetNetworkInfoParams),
     GetServiceStatus(GetServiceStatusParams),
     CheckDependencies(CheckDependenciesParams),
+    // ---- 用户映射（Helper 持有，文件 RPC 以它为准）----
+    IdentityPut(IdentityPutParams),
+    IdentityRemove(IdentityRemoveParams),
+    IdentityList(IdentityListParams),
     // ---- P2 存储：只读 ----
     StorageListDevices(StorageListDevicesParams),
     // ---- P2 存储：高危（必须携带一次性授权）----
@@ -168,6 +172,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "get_network_info",
     "get_service_status",
     "check_dependencies",
+    "identity_put",
+    "identity_remove",
+    "identity_list",
     "storage_list_devices",
     "storage_create_pool",
     "storage_import_pool",
@@ -223,6 +230,9 @@ impl RpcRequest {
             Self::GetNetworkInfo(_) => "get_network_info",
             Self::GetServiceStatus(_) => "get_service_status",
             Self::CheckDependencies(_) => "check_dependencies",
+            Self::IdentityPut(_) => "identity_put",
+            Self::IdentityRemove(_) => "identity_remove",
+            Self::IdentityList(_) => "identity_list",
             Self::StorageListDevices(_) => "storage_list_devices",
             Self::StorageCreatePool(_) => "storage_create_pool",
             Self::StorageImportPool(_) => "storage_import_pool",
@@ -348,6 +358,7 @@ pub enum RpcResult {
     NetworkInfo(NetworkInfo),
     ServiceStatus(ServiceStatusList),
     Dependencies(DependencyReport),
+    Identity(IdentityOperationResult),
     StorageDevices(StorageDeviceList),
     StorageOperation(StorageOperationOutcome),
     File(FileOperationResult),
@@ -603,6 +614,47 @@ pub struct ServiceStatusList {
 /// `check_dependencies` 参数（无）。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CheckDependenciesParams {}
+
+// ---------------------------------------------------------------------------
+// Helper 侧用户映射（ADR-0003）
+//
+// Core 的用户表是业务身份；Helper 需要一份**由自己持有**的 user_id → 宿主机
+// UID/GID 映射，不能直接相信 Core 在文件 RPC 里传来的 uid/gid。
+// ---------------------------------------------------------------------------
+
+/// 一条用户映射。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityEntry {
+    pub user_id: i64,
+    pub uid: u32,
+    pub gid: u32,
+    pub username: String,
+}
+
+/// 新增/更新映射。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityPutParams {
+    pub entry: IdentityEntry,
+}
+
+/// 删除映射。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityRemoveParams {
+    pub user_id: i64,
+}
+
+/// 列出映射（用于 Core 启动对账与排障）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityListParams {}
+
+/// 身份映射操作结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum IdentityOperationResult {
+    Entry(IdentityEntry),
+    Removed,
+    Listing(Vec<IdentityEntry>),
+}
 
 /// 依赖类别。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1121,6 +1173,9 @@ pub const FILE_CHUNK_MAX: u32 = 512 * 1024;
 /// 以谁的身份执行文件操作。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileIdentity {
+    /// ovoNAS 用户 id；Helper 以它查自己的映射表，而不是相信下面的 uid/gid。
+    #[serde(default)]
+    pub user_id: i64,
     pub uid: u32,
     pub gid: u32,
     /// 附加组（用于组权限判断）。
@@ -1815,7 +1870,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 27);
+        assert_eq!(KNOWN_METHODS.len(), 30);
     }
 
     #[test]

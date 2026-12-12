@@ -45,6 +45,8 @@ pub mod codes {
     pub const STORAGE_COMMAND_REJECTED: &str = "storage.command_rejected";
     /// 已通过白名单的命令执行失败（退出码非 0）。
     pub const STORAGE_COMMAND_FAILED: &str = "storage.command_failed";
+    /// 严格模式下挂载点不在 `storage.pool_root` 之下。
+    pub const STORAGE_MOUNT_OUTSIDE_ROOT: &str = "storage.mount_outside_root";
     /// 第一阶段未提供安全实现的操作（例如完全清零需要 `dd`，白名单暂不含）。
     pub const STORAGE_UNSUPPORTED: &str = "storage.operation_unsupported";
 

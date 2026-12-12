@@ -81,6 +81,11 @@ pub struct HelperConfig {
     pub ticket_key_file: PathBuf,
     /// 一次性授权有效期（秒），规格建议 ≈120 秒。
     pub ticket_ttl_secs: u64,
+    /// Helper 自己持有的 `user_id → 宿主机 uid/gid` 映射文件。
+    ///
+    /// 文件必须由 Helper（root）以 0600 维护；Core 只能通过 `identity_put`
+    /// RPC 请求更新，不能直接改。文件缺失时文件操作一律拒绝（fail-closed）。
+    pub identity_map: PathBuf,
 }
 
 impl Default for HelperConfig {
@@ -93,6 +98,7 @@ impl Default for HelperConfig {
             timeout_ms: 10_000,
             ticket_key_file: PathBuf::from("/var/lib/ovonas/helper-ticket.key"),
             ticket_ttl_secs: 120,
+            identity_map: PathBuf::from("/var/lib/ovonas/identity.map"),
         }
     }
 }
