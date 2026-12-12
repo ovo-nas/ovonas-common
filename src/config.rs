@@ -20,6 +20,7 @@ pub struct Config {
     pub logging: LoggingConfig,
     pub auth: AuthConfig,
     pub storage: StorageConfig,
+    pub shares: SharesConfig,
     pub web: WebConfig,
 }
 
@@ -209,6 +210,42 @@ impl Default for StorageConfig {
     }
 }
 
+/// 文件共享协议（§6）：SMB 由 Samba 提供，WebDAV / FTP 由 Core 内置。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct SharesConfig {
+    /// 是否启动内置 WebDAV 服务。
+    pub webdav_enabled: bool,
+    /// WebDAV 监听地址，例如 `0.0.0.0:8080`。
+    pub webdav_bind: String,
+    /// 是否启动内置 FTP 服务。
+    pub ftp_enabled: bool,
+    /// FTP 控制端口监听地址，例如 `0.0.0.0:2121`。
+    pub ftp_bind: String,
+    /// SMB 是否启用（只影响 Core 是否生成/应用 Samba 配置）。
+    pub smb_enabled: bool,
+    pub smb_workgroup: String,
+    /// Helper 写 Samba include 文件的目录（root 可写）。
+    pub smb_config_dir: PathBuf,
+    /// Samba 主配置里 include 的文件名。
+    pub smb_include_file: String,
+}
+
+impl Default for SharesConfig {
+    fn default() -> Self {
+        Self {
+            webdav_enabled: false,
+            webdav_bind: "0.0.0.0:8080".to_owned(),
+            ftp_enabled: false,
+            ftp_bind: "0.0.0.0:2121".to_owned(),
+            smb_enabled: false,
+            smb_workgroup: "WORKGROUP".to_owned(),
+            smb_config_dir: PathBuf::from("/etc/samba/ovonas.d"),
+            smb_include_file: "ovonas-shares.conf".to_owned(),
+        }
+    }
+}
+
 /// 前端静态资源（§21.4：随 Core 发布）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -266,6 +303,21 @@ impl Config {
         if !self.storage.pool_root.is_absolute() {
             return Err(Error::Config(
                 "storage.pool_root 必须是绝对路径（严格沙箱依赖它）".to_owned(),
+            ));
+        }
+        for (key, value) in [
+            ("shares.webdav_bind", &self.shares.webdav_bind),
+            ("shares.ftp_bind", &self.shares.ftp_bind),
+        ] {
+            if value.parse::<std::net::SocketAddr>().is_err() {
+                return Err(Error::Config(format!(
+                    "{key} 必须是 host:port 形式（当前：{value}）"
+                )));
+            }
+        }
+        if self.shares.smb_enabled && !self.shares.smb_config_dir.is_absolute() {
+            return Err(Error::Config(
+                "shares.smb_config_dir 必须是绝对路径".to_owned(),
             ));
         }
         if self.auth.pam_service.trim().is_empty() {

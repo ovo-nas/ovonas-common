@@ -138,6 +138,8 @@ pub enum RpcRequest {
     IdentityPut(IdentityPutParams),
     IdentityRemove(IdentityRemoveParams),
     IdentityList(IdentityListParams),
+    // ---- 共享：SMB 配置应用（WebDAV/FTP 在 Core 内运行）----
+    SmbApply(SmbApplyParams),
     // ---- P2 存储：只读 ----
     StorageListDevices(StorageListDevicesParams),
     // ---- P2 存储：高危（必须携带一次性授权）----
@@ -153,6 +155,7 @@ pub enum RpcRequest {
     FileStat(FileStatParams),
     FileMkdir(FileMkdirParams),
     FileDelete(FileDeleteParams),
+    FileTrash(FileTrashParams),
     FileWriteOpen(FileWriteOpenParams),
     FileWriteChunk(FileWriteChunkParams),
     FileWriteClose(FileWriteCloseParams),
@@ -160,6 +163,7 @@ pub enum RpcRequest {
     FileReadOpen(FileReadOpenParams),
     FileReadChunk(FileReadChunkParams),
     FileReadClose(FileReadCloseParams),
+    FileRename(FileRenameParams),
 }
 
 /// 白名单方法名（用于未知方法识别与审计）。
@@ -175,6 +179,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "identity_put",
     "identity_remove",
     "identity_list",
+    "smb_apply",
     "storage_list_devices",
     "storage_create_pool",
     "storage_import_pool",
@@ -187,6 +192,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "file_stat",
     "file_mkdir",
     "file_delete",
+    "file_trash",
     "file_write_open",
     "file_write_chunk",
     "file_write_close",
@@ -194,6 +200,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "file_read_open",
     "file_read_chunk",
     "file_read_close",
+    "file_rename",
 ];
 
 impl RpcRequest {
@@ -233,6 +240,7 @@ impl RpcRequest {
             Self::IdentityPut(_) => "identity_put",
             Self::IdentityRemove(_) => "identity_remove",
             Self::IdentityList(_) => "identity_list",
+            Self::SmbApply(_) => "smb_apply",
             Self::StorageListDevices(_) => "storage_list_devices",
             Self::StorageCreatePool(_) => "storage_create_pool",
             Self::StorageImportPool(_) => "storage_import_pool",
@@ -245,6 +253,7 @@ impl RpcRequest {
             Self::FileStat(_) => "file_stat",
             Self::FileMkdir(_) => "file_mkdir",
             Self::FileDelete(_) => "file_delete",
+            Self::FileTrash(_) => "file_trash",
             Self::FileWriteOpen(_) => "file_write_open",
             Self::FileWriteChunk(_) => "file_write_chunk",
             Self::FileWriteClose(_) => "file_write_close",
@@ -252,6 +261,7 @@ impl RpcRequest {
             Self::FileReadOpen(_) => "file_read_open",
             Self::FileReadChunk(_) => "file_read_chunk",
             Self::FileReadClose(_) => "file_read_close",
+            Self::FileRename(_) => "file_rename",
         }
     }
 }
@@ -359,6 +369,7 @@ pub enum RpcResult {
     ServiceStatus(ServiceStatusList),
     Dependencies(DependencyReport),
     Identity(IdentityOperationResult),
+    Smb(SmbApplyResult),
     StorageDevices(StorageDeviceList),
     StorageOperation(StorageOperationOutcome),
     File(FileOperationResult),
@@ -646,6 +657,38 @@ pub struct IdentityRemoveParams {
 /// 列出映射（用于 Core 启动对账与排障）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityListParams {}
+
+/// Samba 共享片段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmbShareSpec {
+    pub name: String,
+    /// 宿主机绝对路径（池挂载点 + 相对路径）。
+    pub path: String,
+    pub read_only: bool,
+    pub guest_ok: bool,
+    #[serde(default)]
+    pub allowed_uids: Vec<u32>,
+    #[serde(default)]
+    pub allowed_gids: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmbApplyParams {
+    /// false：删除 include 文件并尝试 reload。
+    pub enabled: bool,
+    #[serde(default)]
+    pub shares: Vec<SmbShareSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmbApplyResult {
+    pub config_path: String,
+    pub reloaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
 
 /// 身份映射操作结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1263,6 +1306,16 @@ pub struct FileDeleteParams {
     pub identity: FileIdentity,
 }
 
+/// 移到回收站（不带票据；供 WebDAV/FTP 已认证会话使用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileDeleteResult {
     pub original_path: String,
@@ -1351,6 +1404,24 @@ pub struct FileReadCloseParams {
     pub session_id: String,
 }
 
+/// 重命名/移动（同一存储池内）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRenameParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub overwrite: bool,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRenameResult {
+    pub entry: FileEntry,
+}
+
 /// 文件类 RPC 的结果集合（避免在 [`RpcResult`] 里堆 11 个同形变体）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
@@ -1365,6 +1436,7 @@ pub enum FileOperationResult {
     ReadOpen(FileReadOpenResult),
     ReadChunk(FileReadChunkResult),
     Closed,
+    Renamed(FileRenameResult),
 }
 
 /// 删除操作的授权目标：`<pool_id>:<path>`（与 CLI/Web 保持一致）。
@@ -1870,7 +1942,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 30);
+        assert_eq!(KNOWN_METHODS.len(), 33);
     }
 
     #[test]
