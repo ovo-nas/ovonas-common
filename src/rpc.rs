@@ -140,6 +140,10 @@ pub enum RpcRequest {
     IdentityList(IdentityListParams),
     // ---- 共享：SMB 配置应用（WebDAV/FTP 在 Core 内运行）----
     SmbApply(SmbApplyParams),
+    SmbSetPassword(SmbSetPasswordParams),
+    // ---- P4 运行时（只读探测）----
+    GetRuntimeStatus(GetRuntimeStatusParams),
+    RuntimeListContainers(RuntimeListContainersParams),
     // ---- P2 存储：只读 ----
     StorageListDevices(StorageListDevicesParams),
     // ---- P2 存储：高危（必须携带一次性授权）----
@@ -180,6 +184,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "identity_remove",
     "identity_list",
     "smb_apply",
+    "smb_set_password",
+    "get_runtime_status",
+    "runtime_list_containers",
     "storage_list_devices",
     "storage_create_pool",
     "storage_import_pool",
@@ -241,6 +248,9 @@ impl RpcRequest {
             Self::IdentityRemove(_) => "identity_remove",
             Self::IdentityList(_) => "identity_list",
             Self::SmbApply(_) => "smb_apply",
+            Self::SmbSetPassword(_) => "smb_set_password",
+            Self::GetRuntimeStatus(_) => "get_runtime_status",
+            Self::RuntimeListContainers(_) => "runtime_list_containers",
             Self::StorageListDevices(_) => "storage_list_devices",
             Self::StorageCreatePool(_) => "storage_create_pool",
             Self::StorageImportPool(_) => "storage_import_pool",
@@ -370,6 +380,9 @@ pub enum RpcResult {
     Dependencies(DependencyReport),
     Identity(IdentityOperationResult),
     Smb(SmbApplyResult),
+    SmbPassword(SmbPasswordResult),
+    RuntimeStatus(RuntimeStatus),
+    RuntimeContainers(ContainerList),
     StorageDevices(StorageDeviceList),
     StorageOperation(StorageOperationOutcome),
     File(FileOperationResult),
@@ -658,6 +671,63 @@ pub struct IdentityRemoveParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityListParams {}
 
+/// `get_runtime_status` 参数（无）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetRuntimeStatusParams {}
+
+/// `runtime_list_containers` 参数（无）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeListContainersParams {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeStatus {
+    pub installed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+/// 容器运行时状态（§7.2 / §7.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeStatus {
+    /// `docker` / `podman` / `None`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    pub installed: bool,
+    pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<ComposeStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked_at: Option<DateTime<Utc>>,
+}
+
+/// 容器条目（§7.3）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerInfo {
+    pub id: String,
+    pub name: String,
+    pub image: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerList {
+    pub items: Vec<ContainerInfo>,
+}
+
 /// Samba 共享片段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmbShareSpec {
@@ -688,6 +758,19 @@ pub struct SmbApplyResult {
     pub reloaded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+}
+
+/// 设置 SMB 密码（`smbpasswd -a -s <host_user>`；密码只用于 stdin，不落日志）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SmbSetPasswordParams {
+    pub user_id: i64,
+    pub password: SecretString,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SmbPasswordResult {
+    pub user_id: i64,
+    pub username: String,
 }
 
 /// 身份映射操作结果。
@@ -1942,7 +2025,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 33);
+        assert_eq!(KNOWN_METHODS.len(), 36);
     }
 
     #[test]

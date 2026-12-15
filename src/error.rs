@@ -78,6 +78,12 @@ pub mod codes {
     pub const FILE_CONFLICT: &str = "file.conflict";
     /// 底层 I/O 失败。
     pub const FILE_IO_ERROR: &str = "file.io_error";
+
+    // ---- P4 运行时 ----
+    /// 当前版本不支持自动安装/卸载容器运行时。
+    pub const RUNTIME_UNSUPPORTED: &str = "runtime.install_unsupported";
+    /// 当前版本尚未启用应用部署（Compose 执行器待补）。
+    pub const APP_INSTALL_UNSUPPORTED: &str = "app.install_unsupported";
 }
 
 /// 面向客户端的结构化错误。

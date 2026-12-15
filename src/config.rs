@@ -21,6 +21,7 @@ pub struct Config {
     pub auth: AuthConfig,
     pub storage: StorageConfig,
     pub shares: SharesConfig,
+    pub apps: AppsConfig,
     pub web: WebConfig,
 }
 
@@ -246,6 +247,25 @@ impl Default for SharesConfig {
     }
 }
 
+/// 应用目录与部署目录（§7 / §8）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct AppsConfig {
+    /// 本地 Catalog 目录：递归查找 `app.yaml`（官方/社区仓库检出后放这里）。
+    pub catalog_dir: PathBuf,
+    /// 应用部署文件目录（compose / override / .env）；后续由 Helper 写入。
+    pub apps_dir: PathBuf,
+}
+
+impl Default for AppsConfig {
+    fn default() -> Self {
+        Self {
+            catalog_dir: PathBuf::from("/var/lib/ovonas/catalog"),
+            apps_dir: PathBuf::from("/var/lib/ovonas/apps"),
+        }
+    }
+}
+
 /// 前端静态资源（§21.4：随 Core 发布）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -314,6 +334,11 @@ impl Config {
                     "{key} 必须是 host:port 形式（当前：{value}）"
                 )));
             }
+        }
+        if !self.apps.catalog_dir.is_absolute() || !self.apps.apps_dir.is_absolute() {
+            return Err(Error::Config(
+                "apps.catalog_dir 与 apps.apps_dir 必须是绝对路径".to_owned(),
+            ));
         }
         if self.shares.smb_enabled && !self.shares.smb_config_dir.is_absolute() {
             return Err(Error::Config(
