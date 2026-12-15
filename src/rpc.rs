@@ -138,8 +138,9 @@ pub enum RpcRequest {
     IdentityPut(IdentityPutParams),
     IdentityRemove(IdentityRemoveParams),
     IdentityList(IdentityListParams),
-    // ---- 共享：SMB 配置应用（WebDAV/FTP 在 Core 内运行）----
+    // ---- 共享：SMB/NFS 配置应用（WebDAV/FTP 在 Core 内运行）----
     SmbApply(SmbApplyParams),
+    NfsApply(NfsApplyParams),
     SmbSetPassword(SmbSetPasswordParams),
     // ---- P4 运行时（只读探测）----
     GetRuntimeStatus(GetRuntimeStatusParams),
@@ -184,6 +185,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "identity_remove",
     "identity_list",
     "smb_apply",
+    "nfs_apply",
     "smb_set_password",
     "get_runtime_status",
     "runtime_list_containers",
@@ -248,6 +250,7 @@ impl RpcRequest {
             Self::IdentityRemove(_) => "identity_remove",
             Self::IdentityList(_) => "identity_list",
             Self::SmbApply(_) => "smb_apply",
+            Self::NfsApply(_) => "nfs_apply",
             Self::SmbSetPassword(_) => "smb_set_password",
             Self::GetRuntimeStatus(_) => "get_runtime_status",
             Self::RuntimeListContainers(_) => "runtime_list_containers",
@@ -380,6 +383,7 @@ pub enum RpcResult {
     Dependencies(DependencyReport),
     Identity(IdentityOperationResult),
     Smb(SmbApplyResult),
+    Nfs(NfsApplyResult),
     SmbPassword(SmbPasswordResult),
     RuntimeStatus(RuntimeStatus),
     RuntimeContainers(ContainerList),
@@ -754,6 +758,31 @@ pub struct SmbApplyParams {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmbApplyResult {
+    pub config_path: String,
+    pub reloaded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// NFS 导出片段。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsExportSpec {
+    pub name: String,
+    pub path: String,
+    pub read_only: bool,
+    /// 客户端列表，例如 `*`、`192.168.1.0/24` 或 `10.0.0.0/8 192.168.1.5`。
+    pub clients: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsApplyParams {
+    pub enabled: bool,
+    #[serde(default)]
+    pub exports: Vec<NfsExportSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NfsApplyResult {
     pub config_path: String,
     pub reloaded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2025,7 +2054,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 36);
+        assert_eq!(KNOWN_METHODS.len(), 37);
     }
 
     #[test]

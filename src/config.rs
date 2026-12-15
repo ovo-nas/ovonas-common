@@ -230,6 +230,12 @@ pub struct SharesConfig {
     pub smb_config_dir: PathBuf,
     /// Samba 主配置里 include 的文件名。
     pub smb_include_file: String,
+    /// NFS 是否启用（Core 生成 exports 片段，Helper 写文件并 exportfs -ra）。
+    pub nfs_enabled: bool,
+    /// NFS exports.d 目录。
+    pub nfs_exports_dir: PathBuf,
+    /// NFS exports 片段文件名。
+    pub nfs_exports_file: String,
 }
 
 impl Default for SharesConfig {
@@ -243,6 +249,9 @@ impl Default for SharesConfig {
             smb_workgroup: "WORKGROUP".to_owned(),
             smb_config_dir: PathBuf::from("/etc/samba/ovonas.d"),
             smb_include_file: "ovonas-shares.conf".to_owned(),
+            nfs_enabled: false,
+            nfs_exports_dir: PathBuf::from("/etc/exports.d"),
+            nfs_exports_file: "ovonas.exports".to_owned(),
         }
     }
 }
@@ -343,6 +352,11 @@ impl Config {
         if self.shares.smb_enabled && !self.shares.smb_config_dir.is_absolute() {
             return Err(Error::Config(
                 "shares.smb_config_dir 必须是绝对路径".to_owned(),
+            ));
+        }
+        if self.shares.nfs_enabled && !self.shares.nfs_exports_dir.is_absolute() {
+            return Err(Error::Config(
+                "shares.nfs_exports_dir 必须是绝对路径".to_owned(),
             ));
         }
         if self.auth.pam_service.trim().is_empty() {
