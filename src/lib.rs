@@ -22,6 +22,7 @@ pub mod error;
 pub mod ids;
 pub mod rpc;
 pub mod secret;
+pub mod settings;
 pub mod task;
 
 /// Core / Helper / CLI 共享的构建版本号。

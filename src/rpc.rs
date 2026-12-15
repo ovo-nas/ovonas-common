@@ -10,6 +10,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::config::Config;
 use crate::error::{Problem, codes};
 use crate::ids::{RequestId, TicketId};
 use crate::secret::SecretString;
@@ -142,6 +143,8 @@ pub enum RpcRequest {
     SmbApply(SmbApplyParams),
     NfsApply(NfsApplyParams),
     SmbSetPassword(SmbSetPasswordParams),
+    /// 设置写回：Helper 以 root 校验白名单并原子写入 `config.toml`。
+    ConfigPatch(ConfigPatchParams),
     // ---- P4 运行时（只读探测）----
     GetRuntimeStatus(GetRuntimeStatusParams),
     RuntimeListContainers(RuntimeListContainersParams),
@@ -187,6 +190,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "smb_apply",
     "nfs_apply",
     "smb_set_password",
+    "config_patch",
     "get_runtime_status",
     "runtime_list_containers",
     "storage_list_devices",
@@ -252,6 +256,7 @@ impl RpcRequest {
             Self::SmbApply(_) => "smb_apply",
             Self::NfsApply(_) => "nfs_apply",
             Self::SmbSetPassword(_) => "smb_set_password",
+            Self::ConfigPatch(_) => "config_patch",
             Self::GetRuntimeStatus(_) => "get_runtime_status",
             Self::RuntimeListContainers(_) => "runtime_list_containers",
             Self::StorageListDevices(_) => "storage_list_devices",
@@ -385,6 +390,7 @@ pub enum RpcResult {
     Smb(SmbApplyResult),
     Nfs(NfsApplyResult),
     SmbPassword(SmbPasswordResult),
+    Config(Box<ConfigPatchResult>),
     RuntimeStatus(RuntimeStatus),
     RuntimeContainers(ContainerList),
     StorageDevices(StorageDeviceList),
@@ -800,6 +806,20 @@ pub struct SmbSetPasswordParams {
 pub struct SmbPasswordResult {
     pub user_id: i64,
     pub username: String,
+}
+
+/// 设置写回请求：`patch` 只允许 `ovonas_common::settings::WRITABLE_KEYS` 中的键。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigPatchParams {
+    pub patch: serde_json::Value,
+}
+
+/// 设置写回结果；`config` 是校验后的完整配置（Core 据此构造公开视图）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigPatchResult {
+    pub updated: bool,
+    pub restart_required: bool,
+    pub config: Config,
 }
 
 /// 身份映射操作结果。
@@ -2054,7 +2074,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 37);
+        assert_eq!(KNOWN_METHODS.len(), 38);
     }
 
     #[test]
