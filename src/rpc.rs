@@ -40,6 +40,7 @@ pub enum OperationKind {
     /// 永久删除（清空回收站 / 单条永久删除），比 [`Self::FileDelete`] 更高危。
     FilePurge,
     UserCreate,
+    UserUpdate,
     UserDelete,
     GroupCreate,
     GroupDelete,
@@ -68,6 +69,7 @@ impl OperationKind {
             Self::FileDelete => "file.delete",
             Self::FilePurge => "file.purge",
             Self::UserCreate => "user.create",
+            Self::UserUpdate => "user.update",
             Self::UserDelete => "user.delete",
             Self::GroupCreate => "group.create",
             Self::GroupDelete => "group.delete",
@@ -666,9 +668,14 @@ pub struct IdentityEntry {
 }
 
 /// 新增/更新映射。
+///
+/// 新映射或映射变化必须携带与目标字段绑定的重新认证票据；Helper 会从
+/// `entry` 重新计算摘要校验，不信任 Core 传入的摘要。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityPutParams {
     pub entry: IdentityEntry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TicketUse>,
 }
 
 /// 删除映射。
@@ -1667,6 +1674,23 @@ pub fn user_delete_digest(user_id: i64, username: &str) -> String {
         OperationKind::UserDelete,
         &user_delete_target(user_id),
         &serde_json::json!({ "user_id": user_id, "username": username }),
+    )
+}
+
+/// 用户身份映射票据的规范化摘要：绑定用户名、宿主机 UID 与 GID。
+///
+/// 前端 `UsersPage` 在 `user.create` 重新认证时必须使用相同字段
+/// `{ username, uid, gid }` 与目标用户名计算摘要。
+#[must_use]
+pub fn user_identity_digest(op: OperationKind, username: &str, uid: u32, gid: u32) -> String {
+    operation_digest(
+        op,
+        username,
+        &serde_json::json!({
+            "username": username,
+            "uid": uid,
+            "gid": gid,
+        }),
     )
 }
 
