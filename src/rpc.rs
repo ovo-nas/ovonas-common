@@ -26,6 +26,7 @@ pub enum OperationKind {
     StoragePoolDestroy,
     StoragePoolUnmount,
     DiskWipe,
+    StorageDiskPartition,
     FilesystemCheck,
     BtrfsDeviceAdd,
     BtrfsDeviceRemove,
@@ -57,6 +58,7 @@ impl OperationKind {
             Self::StoragePoolDestroy => "storage.pool.destroy",
             Self::StoragePoolUnmount => "storage.pool.unmount",
             Self::DiskWipe => "storage.disk.wipe",
+            Self::StorageDiskPartition => "storage.disk.partition",
             Self::FilesystemCheck => "storage.filesystem.check",
             Self::BtrfsDeviceAdd => "storage.btrfs.device_add",
             Self::BtrfsDeviceRemove => "storage.btrfs.device_remove",
@@ -160,6 +162,7 @@ pub enum RpcRequest {
     StorageScrub(StorageScrubParams),
     StorageDestroyPool(StorageDestroyPoolParams),
     StorageWipeDevice(StorageWipeDeviceParams),
+    StorageDiskPartition(StoragePartitionDiskParams),
     // ---- P3 文件：全部经 Helper，以目标 UID/GID 执行（ADR-0003）----
     FileList(FileListParams),
     FileStat(FileStatParams),
@@ -203,6 +206,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "storage_scrub",
     "storage_destroy_pool",
     "storage_wipe_device",
+    "storage_disk_partition",
     "file_list",
     "file_stat",
     "file_mkdir",
@@ -236,6 +240,7 @@ impl RpcRequest {
             Self::StorageScrub(params) => Some(params.ticket.clone()),
             Self::StorageDestroyPool(params) => Some(params.ticket.clone()),
             Self::StorageWipeDevice(params) => Some(params.ticket.clone()),
+            Self::StorageDiskPartition(params) => Some(params.ticket.clone()),
             Self::FileDelete(params) => Some(params.ticket.clone()),
             _ => None,
         }
@@ -269,6 +274,7 @@ impl RpcRequest {
             Self::StorageScrub(_) => "storage_scrub",
             Self::StorageDestroyPool(_) => "storage_destroy_pool",
             Self::StorageWipeDevice(_) => "storage_wipe_device",
+            Self::StorageDiskPartition(_) => "storage_disk_partition",
             Self::FileList(_) => "file_list",
             Self::FileStat(_) => "file_stat",
             Self::FileMkdir(_) => "file_mkdir",
@@ -1244,6 +1250,31 @@ pub fn storage_wipe_digest(stable_id: &str, level: &str) -> String {
     )
 }
 
+/// 整盘分区计划的规范化 JSON（Core 与 Helper 必须使用同一份）。
+#[must_use]
+pub fn storage_partition_plan(stable_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "partition_disk",
+        "device": stable_id.trim(),
+    })
+}
+
+/// 整盘分区的授权目标（稳定设备标识）。
+#[must_use]
+pub fn storage_partition_target(stable_id: &str) -> String {
+    stable_id.trim().to_owned()
+}
+
+/// 整盘分区的授权摘要。
+#[must_use]
+pub fn storage_partition_digest(stable_id: &str) -> String {
+    operation_digest(
+        OperationKind::StorageDiskPartition,
+        &storage_partition_target(stable_id),
+        &storage_partition_plan(stable_id),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 存储 RPC 参数
 // ---------------------------------------------------------------------------
@@ -1340,6 +1371,14 @@ pub struct StorageWipeDeviceParams {
     pub device: StorageDeviceId,
     /// `signatures` / `full_zero`（`full-zero` 也接受；原样进入摘要）。
     pub level: String,
+}
+
+/// 整盘分区：`storage_disk_partition`。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePartitionDiskParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub device: StorageDeviceId,
 }
 
 // ---------------------------------------------------------------------------
@@ -2098,7 +2137,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 38);
+        assert_eq!(KNOWN_METHODS.len(), 39);
     }
 
     #[test]
