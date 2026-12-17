@@ -1293,6 +1293,11 @@ pub struct StorageCreatePoolParams {
     pub data_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_profile: Option<String>,
+    /// 新建文件系统根目录属主（来自任务发起用户的宿主映射）；不参与授权摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_gid: Option<u32>,
 }
 
 /// 显式导入已有文件系统：`storage_import_pool`。
@@ -1311,6 +1316,11 @@ pub struct StorageImportPoolParams {
     pub data_profile: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metadata_profile: Option<String>,
+    /// 导入后池根目录属主；不参与授权摘要。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_uid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_gid: Option<u32>,
 }
 
 /// 挂载已登记的存储池：`storage_mount`。
@@ -2184,6 +2194,8 @@ mod storage_rpc_tests {
             mount_path: "/mnt/media".to_owned(),
             data_profile: Some("raid1".to_owned()),
             metadata_profile: Some("raid1".to_owned()),
+            root_uid: None,
+            root_gid: None,
         }
     }
 
@@ -2301,6 +2313,8 @@ mod storage_rpc_tests {
             mount_path: "/mnt/old".to_owned(),
             data_profile: None,
             metadata_profile: None,
+            root_uid: None,
+            root_gid: None,
         }));
         let decoded =
             Request::decode(&serde_json::to_vec(&request).expect("serialize")).expect("decode");
@@ -2325,6 +2339,8 @@ mod storage_rpc_tests {
                 mount_path: "/mnt/old".to_owned(),
                 data_profile: None,
                 metadata_profile: None,
+                root_uid: None,
+                root_gid: None,
             })),
             Request::new(RpcRequest::StorageMount(StorageMountParams {
                 ticket: requested.clone(),
