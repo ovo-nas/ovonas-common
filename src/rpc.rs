@@ -175,6 +175,7 @@ pub enum RpcRequest {
     FileTrashEmpty(FileTrashEmptyParams),
     FilePurge(FilePurgeParams),
     FilePurgeBatch(FilePurgeBatchParams),
+    FileMoveCleanup(FileMoveCleanupParams),
     FileWriteOpen(FileWriteOpenParams),
     FileWriteChunk(FileWriteChunkParams),
     FileWriteClose(FileWriteCloseParams),
@@ -224,6 +225,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "file_trash_empty",
     "file_purge",
     "file_purge_batch",
+    "file_move_cleanup",
     "file_write_open",
     "file_write_chunk",
     "file_write_close",
@@ -302,6 +304,7 @@ impl RpcRequest {
             Self::FileTrashEmpty(_) => "file_trash_empty",
             Self::FilePurge(_) => "file_purge",
             Self::FilePurgeBatch(_) => "file_purge_batch",
+            Self::FileMoveCleanup(_) => "file_move_cleanup",
             Self::FileWriteOpen(_) => "file_write_open",
             Self::FileWriteChunk(_) => "file_write_chunk",
             Self::FileWriteClose(_) => "file_write_close",
@@ -1659,6 +1662,16 @@ pub fn file_purge_digest(pool_id: &str, path: &str) -> String {
     )
 }
 
+/// 后台移动任务成功复制后的源清理（直接移除，不进入回收站）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMoveCleanupParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePurgeBatchItem {
     pub pool_id: String,
@@ -2340,7 +2353,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 45);
+        assert_eq!(KNOWN_METHODS.len(), 46);
     }
 
     #[test]
