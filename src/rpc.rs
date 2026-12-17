@@ -159,6 +159,7 @@ pub enum RpcRequest {
     StorageImportPool(StorageImportPoolParams),
     StorageMount(StorageMountParams),
     StorageUnmount(StorageUnmountParams),
+    StorageAutoUnmount(StorageAutoUnmountParams),
     StorageScrub(StorageScrubParams),
     StorageDestroyPool(StorageDestroyPoolParams),
     StorageWipeDevice(StorageWipeDeviceParams),
@@ -210,6 +211,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "storage_import_pool",
     "storage_mount",
     "storage_unmount",
+    "storage_auto_unmount",
     "storage_scrub",
     "storage_destroy_pool",
     "storage_wipe_device",
@@ -289,6 +291,7 @@ impl RpcRequest {
             Self::StorageImportPool(_) => "storage_import_pool",
             Self::StorageMount(_) => "storage_mount",
             Self::StorageUnmount(_) => "storage_unmount",
+            Self::StorageAutoUnmount(_) => "storage_auto_unmount",
             Self::StorageScrub(_) => "storage_scrub",
             Self::StorageDestroyPool(_) => "storage_destroy_pool",
             Self::StorageWipeDevice(_) => "storage_wipe_device",
@@ -1373,6 +1376,17 @@ pub struct StorageUnmountParams {
     pub mount_path: String,
 }
 
+/// 成员盘离线时的内部自动卸载（Core 监控触发，不需要用户票据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageAutoUnmountParams {
+    pub pool_id: String,
+    pub pool_name: String,
+    /// `ext4` / `btrfs`，成员盘消失导致 UUID 无法解析时用于校验挂载类型。
+    pub filesystem: String,
+    pub fs_uuid: String,
+    pub mount_path: String,
+}
+
 /// Btrfs scrub：`storage_scrub`（票据类型复用 `storage.filesystem.check`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageScrubParams {
@@ -2353,7 +2367,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 46);
+        assert_eq!(KNOWN_METHODS.len(), 47);
     }
 
     #[test]
