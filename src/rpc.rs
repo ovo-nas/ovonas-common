@@ -169,6 +169,11 @@ pub enum RpcRequest {
     FileMkdir(FileMkdirParams),
     FileDelete(FileDeleteParams),
     FileTrash(FileTrashParams),
+    FileTrashList(FileTrashListParams),
+    FileTrashRestore(FileTrashRestoreParams),
+    FileTrashPurge(FileTrashPurgeParams),
+    FileTrashEmpty(FileTrashEmptyParams),
+    FilePurge(FilePurgeParams),
     FileWriteOpen(FileWriteOpenParams),
     FileWriteChunk(FileWriteChunkParams),
     FileWriteClose(FileWriteCloseParams),
@@ -212,6 +217,11 @@ pub const KNOWN_METHODS: &[&str] = &[
     "file_mkdir",
     "file_delete",
     "file_trash",
+    "file_trash_list",
+    "file_trash_restore",
+    "file_trash_purge",
+    "file_trash_empty",
+    "file_purge",
     "file_write_open",
     "file_write_chunk",
     "file_write_close",
@@ -242,6 +252,9 @@ impl RpcRequest {
             Self::StorageWipeDevice(params) => Some(params.ticket.clone()),
             Self::StorageDiskPartition(params) => Some(params.ticket.clone()),
             Self::FileDelete(params) => Some(params.ticket.clone()),
+            Self::FileTrashPurge(params) => Some(params.ticket.clone()),
+            Self::FileTrashEmpty(params) => Some(params.ticket.clone()),
+            Self::FilePurge(params) => Some(params.ticket.clone()),
             _ => None,
         }
     }
@@ -280,6 +293,11 @@ impl RpcRequest {
             Self::FileMkdir(_) => "file_mkdir",
             Self::FileDelete(_) => "file_delete",
             Self::FileTrash(_) => "file_trash",
+            Self::FileTrashList(_) => "file_trash_list",
+            Self::FileTrashRestore(_) => "file_trash_restore",
+            Self::FileTrashPurge(_) => "file_trash_purge",
+            Self::FileTrashEmpty(_) => "file_trash_empty",
+            Self::FilePurge(_) => "file_purge",
             Self::FileWriteOpen(_) => "file_write_open",
             Self::FileWriteChunk(_) => "file_write_chunk",
             Self::FileWriteClose(_) => "file_write_close",
@@ -1511,6 +1529,132 @@ pub struct FileDeleteResult {
     pub trashed_to: String,
 }
 
+/// 回收站条目（只暴露安全展示字段，不包含内部文件句柄或宿主路径）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrashItem {
+    pub trashed_name: String,
+    pub original_path: String,
+    pub trashed_to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deleted_at: Option<String>,
+    pub size_bytes: u64,
+    pub kind: String,
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashListResult {
+    pub items: Vec<TrashItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashListParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashRestoreParams {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub trashed_name: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashPurgeParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub pool_id: String,
+    pub mount_path: String,
+    pub trashed_name: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileTrashEmptyParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub pool_id: String,
+    pub mount_path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePurgeParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+/// 回收站/永久删除的票据目标与摘要助手。
+#[must_use]
+pub fn file_trash_purge_target(pool_id: &str, trashed_name: &str) -> String {
+    format!("{pool_id}:trash:{trashed_name}")
+}
+
+#[must_use]
+pub fn file_trash_purge_plan(pool_id: &str, trashed_name: &str) -> serde_json::Value {
+    serde_json::json!({ "pool": pool_id, "trashed_name": trashed_name })
+}
+
+#[must_use]
+pub fn file_trash_purge_digest(pool_id: &str, trashed_name: &str) -> String {
+    operation_digest(
+        OperationKind::FilePurge,
+        &file_trash_purge_target(pool_id, trashed_name),
+        &file_trash_purge_plan(pool_id, trashed_name),
+    )
+}
+
+#[must_use]
+pub fn file_trash_empty_target(pool_id: &str) -> String {
+    format!("{pool_id}:trash")
+}
+
+#[must_use]
+pub fn file_trash_empty_plan(pool_id: &str) -> serde_json::Value {
+    serde_json::json!({ "pool": pool_id })
+}
+
+#[must_use]
+pub fn file_trash_empty_digest(pool_id: &str) -> String {
+    operation_digest(
+        OperationKind::FilePurge,
+        &file_trash_empty_target(pool_id),
+        &file_trash_empty_plan(pool_id),
+    )
+}
+
+/// 直接永久删除文件/目录的票据摘要（Shift+Delete）。
+#[must_use]
+pub fn file_purge_target(pool_id: &str, path: &str) -> String {
+    file_target(pool_id, path)
+}
+
+#[must_use]
+pub fn file_purge_plan(pool_id: &str, path: &str) -> serde_json::Value {
+    file_delete_plan(pool_id, path)
+}
+
+#[must_use]
+pub fn file_purge_digest(pool_id: &str, path: &str) -> String {
+    operation_digest(
+        OperationKind::FilePurge,
+        &file_purge_target(pool_id, path),
+        &file_purge_plan(pool_id, path),
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileWriteOpenParams {
     pub pool_id: String,
@@ -1617,6 +1761,10 @@ pub enum FileOperationResult {
     Listing(FileListResult),
     Entry(FileEntry),
     Delete(FileDeleteResult),
+    TrashListing(FileTrashListResult),
+    Restored(FileRenameResult),
+    Purged,
+    TrashEmptied { count: u64 },
     WriteOpen(FileWriteOpenResult),
     WriteChunk(FileWriteChunkResult),
     WriteClose(FileEntry),
@@ -2147,7 +2295,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 39);
+        assert_eq!(KNOWN_METHODS.len(), 44);
     }
 
     #[test]
