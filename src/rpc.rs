@@ -174,6 +174,7 @@ pub enum RpcRequest {
     FileTrashPurge(FileTrashPurgeParams),
     FileTrashEmpty(FileTrashEmptyParams),
     FilePurge(FilePurgeParams),
+    FilePurgeBatch(FilePurgeBatchParams),
     FileWriteOpen(FileWriteOpenParams),
     FileWriteChunk(FileWriteChunkParams),
     FileWriteClose(FileWriteCloseParams),
@@ -222,6 +223,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "file_trash_purge",
     "file_trash_empty",
     "file_purge",
+    "file_purge_batch",
     "file_write_open",
     "file_write_chunk",
     "file_write_close",
@@ -255,6 +257,7 @@ impl RpcRequest {
             Self::FileTrashPurge(params) => Some(params.ticket.clone()),
             Self::FileTrashEmpty(params) => Some(params.ticket.clone()),
             Self::FilePurge(params) => Some(params.ticket.clone()),
+            Self::FilePurgeBatch(params) => Some(params.ticket.clone()),
             _ => None,
         }
     }
@@ -298,6 +301,7 @@ impl RpcRequest {
             Self::FileTrashPurge(_) => "file_trash_purge",
             Self::FileTrashEmpty(_) => "file_trash_empty",
             Self::FilePurge(_) => "file_purge",
+            Self::FilePurgeBatch(_) => "file_purge_batch",
             Self::FileWriteOpen(_) => "file_write_open",
             Self::FileWriteChunk(_) => "file_write_chunk",
             Self::FileWriteClose(_) => "file_write_close",
@@ -1656,6 +1660,47 @@ pub fn file_purge_digest(pool_id: &str, path: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePurgeBatchItem {
+    pub pool_id: String,
+    pub mount_path: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FilePurgeBatchParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub items: Vec<FilePurgeBatchItem>,
+    #[serde(flatten)]
+    pub identity: FileIdentity,
+}
+
+#[must_use]
+pub fn file_purge_batch_target() -> String {
+    "batch:file.purge".to_owned()
+}
+
+#[must_use]
+pub fn file_purge_batch_plan(pairs: &[(String, String)]) -> serde_json::Value {
+    let mut sorted = pairs.to_vec();
+    sorted.sort();
+    let items: Vec<serde_json::Value> = sorted
+        .into_iter()
+        .map(|(pool, path)| serde_json::json!({ "pool": pool, "path": path }))
+        .collect();
+    serde_json::json!({ "items": items })
+}
+
+#[must_use]
+pub fn file_purge_batch_digest(pairs: &[(String, String)]) -> String {
+    operation_digest(
+        OperationKind::FilePurge,
+        &file_purge_batch_target(),
+        &file_purge_batch_plan(pairs),
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileWriteOpenParams {
     pub pool_id: String,
     pub mount_path: String,
@@ -2295,7 +2340,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 44);
+        assert_eq!(KNOWN_METHODS.len(), 45);
     }
 
     #[test]
