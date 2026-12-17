@@ -46,6 +46,8 @@ pub enum OperationKind {
     GroupCreate,
     GroupDelete,
     RuntimeInstall,
+    /// 清空审计日志（只删 Core 审计表与 JSONL 文件）。
+    AuditClear,
 }
 
 impl OperationKind {
@@ -76,6 +78,7 @@ impl OperationKind {
             Self::GroupCreate => "group.create",
             Self::GroupDelete => "group.delete",
             Self::RuntimeInstall => "runtime.install",
+            Self::AuditClear => "audit.clear",
         }
     }
 }
@@ -1928,6 +1931,26 @@ pub fn operation_digest(op: OperationKind, target: &str, plan: &serde_json::Valu
     hasher.update([0x1f]);
     hasher.update(canonical_json(plan).as_bytes());
     to_hex(&hasher.finalize())
+}
+
+/// 清空审计日志的票据目标、计划与摘要。
+#[must_use]
+pub fn audit_clear_target() -> String {
+    "audit/events".to_owned()
+}
+
+#[must_use]
+pub fn audit_clear_plan() -> serde_json::Value {
+    serde_json::json!({ "action": OperationKind::AuditClear.as_str() })
+}
+
+#[must_use]
+pub fn audit_clear_digest() -> String {
+    operation_digest(
+        OperationKind::AuditClear,
+        &audit_clear_target(),
+        &audit_clear_plan(),
+    )
 }
 
 /// 删除用户票据的稳定目标标识（与用户名解耦，避免改名后票据仍然可用）。
