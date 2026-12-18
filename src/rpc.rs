@@ -146,8 +146,10 @@ pub enum RpcRequest {
     IdentityPut(IdentityPutParams),
     IdentityRemove(IdentityRemoveParams),
     IdentityList(IdentityListParams),
-    /// 同步 ovoNAS 账号密码校验器（Argon2 PHC）到 Helper，供高危操作二次认证使用。
-    UserCredentialPut(UserCredentialPutParams),
+    /// 用映射的宿主机 Linux 账号 PAM 校验 ovoNAS 登录密码（登录/WebDAV/FTP）。
+    UserAuthenticate(UserAuthenticateParams),
+    /// 通过 Helper `chpasswd` 修改映射宿主机 Linux 账号的密码。
+    UserSetPassword(UserSetPasswordParams),
     // ---- 共享：SMB/NFS 配置应用（WebDAV/FTP 在 Core 内运行）----
     SmbApply(SmbApplyParams),
     NfsApply(NfsApplyParams),
@@ -207,7 +209,8 @@ pub const KNOWN_METHODS: &[&str] = &[
     "identity_put",
     "identity_remove",
     "identity_list",
-    "user_credential_put",
+    "user_authenticate",
+    "user_set_password",
     "smb_apply",
     "nfs_apply",
     "smb_set_password",
@@ -291,7 +294,8 @@ impl RpcRequest {
             Self::IdentityPut(_) => "identity_put",
             Self::IdentityRemove(_) => "identity_remove",
             Self::IdentityList(_) => "identity_list",
-            Self::UserCredentialPut(_) => "user_credential_put",
+            Self::UserAuthenticate(_) => "user_authenticate",
+            Self::UserSetPassword(_) => "user_set_password",
             Self::SmbApply(_) => "smb_apply",
             Self::NfsApply(_) => "nfs_apply",
             Self::SmbSetPassword(_) => "smb_set_password",
@@ -437,7 +441,8 @@ pub enum RpcResult {
     ServiceStatus(ServiceStatusList),
     Dependencies(DependencyReport),
     Identity(IdentityOperationResult),
-    Credential(UserCredentialResult),
+    UserAuthenticated(UserAuthResult),
+    UserPasswordChanged(UserPasswordResult),
     Smb(SmbApplyResult),
     Nfs(NfsApplyResult),
     SmbPassword(SmbPasswordResult),
@@ -727,22 +732,37 @@ pub struct IdentityPutParams {
     pub ticket: Option<TicketUse>,
 }
 
-/// 同步一个 ovoNAS 用户的登录密码校验器到 Helper。
-///
-/// `password_hash` 是 Argon2id PHC 字符串，不是明文密码；Helper 只在二次认证时
-/// 用它独立校验，不把哈希返回给 Core，也不写入审计。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserCredentialPutParams {
-    pub user_id: i64,
+/// 登录密码校验参数：Core 用户名 + 明文密码；Helper 解析其映射的 Linux 账号并用 PAM 校验。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserAuthenticateParams {
     pub username: String,
-    pub password_hash: String,
+    pub password: SecretString,
 }
 
-/// 凭据同步结果（不包含哈希）。
+/// 登录口令校验成功结果（不含密码）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct UserCredentialResult {
+pub struct UserAuthResult {
+    pub user_id: i64,
+    pub uid: u32,
+    pub gid: u32,
+    pub username: String,
+    /// 实际通过 PAM 校验的宿主机 Linux 用户名（由 UID 反查）。
+    pub host_username: String,
+}
+
+/// 修改映射宿主机 Linux 账号密码参数。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSetPasswordParams {
+    pub user_id: i64,
+    pub password: SecretString,
+}
+
+/// Linux 密码修改结果（不含密码）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserPasswordResult {
     pub user_id: i64,
     pub username: String,
+    pub host_username: String,
 }
 
 /// 删除映射。
@@ -2466,7 +2486,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 50);
+        assert_eq!(KNOWN_METHODS.len(), 51);
     }
 
     #[test]

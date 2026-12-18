@@ -155,7 +155,6 @@ pub struct AuthConfig {
     pub lockout_minutes: i64,
     /// PAM service 名称，由安装脚本写入 `/etc/pam.d/ovonas`。
     pub pam_service: String,
-    pub argon2: Argon2Config,
 }
 
 impl Default for AuthConfig {
@@ -166,26 +165,6 @@ impl Default for AuthConfig {
             login_max_failures: 5,
             lockout_minutes: 15,
             pam_service: "ovonas".to_owned(),
-            argon2: Argon2Config::default(),
-        }
-    }
-}
-
-/// Argon2id 参数；默认取 OWASP 推荐的下限。
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(default)]
-pub struct Argon2Config {
-    pub m_cost_kib: u32,
-    pub t_cost: u32,
-    pub p_cost: u32,
-}
-
-impl Default for Argon2Config {
-    fn default() -> Self {
-        Self {
-            m_cost_kib: 19_456,
-            t_cost: 2,
-            p_cost: 1,
         }
     }
 }
