@@ -150,6 +150,12 @@ pub enum RpcRequest {
     UserAuthenticate(UserAuthenticateParams),
     /// 通过 Helper `chpasswd` 修改映射宿主机 Linux 账号的密码。
     UserSetPassword(UserSetPasswordParams),
+    /// 创建/确认 ovoNAS 用户对应的 Linux 系统账号（useradd/groupadd）。
+    LinuxUserEnsure(LinuxUserEnsureParams),
+    /// 同步修改 ovoNAS 用户名与 UID/GID 到 Linux 系统账号（usermod/groupmod/groupadd）。
+    LinuxUserSync(LinuxUserSyncParams),
+    /// 删除 ovoNAS 用户对应的 Linux 系统账号（userdel/groupdel）。
+    LinuxUserDelete(LinuxUserDeleteParams),
     // ---- 共享：SMB/NFS 配置应用（WebDAV/FTP 在 Core 内运行）----
     SmbApply(SmbApplyParams),
     NfsApply(NfsApplyParams),
@@ -211,6 +217,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "identity_list",
     "user_authenticate",
     "user_set_password",
+    "linux_user_ensure",
+    "linux_user_sync",
+    "linux_user_delete",
     "smb_apply",
     "nfs_apply",
     "smb_set_password",
@@ -296,6 +305,9 @@ impl RpcRequest {
             Self::IdentityList(_) => "identity_list",
             Self::UserAuthenticate(_) => "user_authenticate",
             Self::UserSetPassword(_) => "user_set_password",
+            Self::LinuxUserEnsure(_) => "linux_user_ensure",
+            Self::LinuxUserSync(_) => "linux_user_sync",
+            Self::LinuxUserDelete(_) => "linux_user_delete",
             Self::SmbApply(_) => "smb_apply",
             Self::NfsApply(_) => "nfs_apply",
             Self::SmbSetPassword(_) => "smb_set_password",
@@ -443,6 +455,7 @@ pub enum RpcResult {
     Identity(IdentityOperationResult),
     UserAuthenticated(UserAuthResult),
     UserPasswordChanged(UserPasswordResult),
+    LinuxUser(LinuxUserResult),
     Smb(SmbApplyResult),
     Nfs(NfsApplyResult),
     SmbPassword(SmbPasswordResult),
@@ -730,6 +743,45 @@ pub struct IdentityPutParams {
     pub entry: IdentityEntry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<TicketUse>,
+}
+
+/// 创建/确认 Linux 系统账号参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxUserEnsureParams {
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// 同步 Linux 系统账号改名 / UID / GID 参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxUserSyncParams {
+    pub user_id: i64,
+    pub old_username: String,
+    pub new_username: String,
+    pub old_uid: u32,
+    pub old_gid: u32,
+    pub new_uid: u32,
+    pub new_gid: u32,
+}
+
+/// 删除 Linux 系统账号参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxUserDeleteParams {
+    pub user_id: i64,
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+/// Linux 系统账号同步结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxUserResult {
+    pub username: String,
+    pub uid: u32,
+    pub gid: u32,
+    /// ensure/sync 是否实际修改了宿主机账号；delete 是否实际删除了账号。
+    pub changed: bool,
 }
 
 /// 登录密码校验参数：Core 用户名 + 明文密码；Helper 解析其映射的 Linux 账号并用 PAM 校验。
@@ -2486,7 +2538,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 51);
+        assert_eq!(KNOWN_METHODS.len(), 54);
     }
 
     #[test]
