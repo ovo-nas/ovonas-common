@@ -164,6 +164,7 @@ pub enum RpcRequest {
     StorageUnmount(StorageUnmountParams),
     StorageAutoUnmount(StorageAutoUnmountParams),
     StorageScrub(StorageScrubParams),
+    StorageBtrfsDeviceAdd(StorageBtrfsDeviceAddParams),
     StorageDestroyPool(StorageDestroyPoolParams),
     StorageWipeDevice(StorageWipeDeviceParams),
     StorageDiskPartition(StoragePartitionDiskParams),
@@ -216,6 +217,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "storage_unmount",
     "storage_auto_unmount",
     "storage_scrub",
+    "storage_btrfs_device_add",
     "storage_destroy_pool",
     "storage_wipe_device",
     "storage_disk_partition",
@@ -257,6 +259,7 @@ impl RpcRequest {
             Self::StorageMount(params) => Some(params.ticket.clone()),
             Self::StorageUnmount(params) => Some(params.ticket.clone()),
             Self::StorageScrub(params) => Some(params.ticket.clone()),
+            Self::StorageBtrfsDeviceAdd(params) => Some(params.ticket.clone()),
             Self::StorageDestroyPool(params) => Some(params.ticket.clone()),
             Self::StorageWipeDevice(params) => Some(params.ticket.clone()),
             Self::StorageDiskPartition(params) => Some(params.ticket.clone()),
@@ -296,6 +299,7 @@ impl RpcRequest {
             Self::StorageUnmount(_) => "storage_unmount",
             Self::StorageAutoUnmount(_) => "storage_auto_unmount",
             Self::StorageScrub(_) => "storage_scrub",
+            Self::StorageBtrfsDeviceAdd(_) => "storage_btrfs_device_add",
             Self::StorageDestroyPool(_) => "storage_destroy_pool",
             Self::StorageWipeDevice(_) => "storage_wipe_device",
             Self::StorageDiskPartition(_) => "storage_disk_partition",
@@ -1261,6 +1265,25 @@ pub fn storage_pool_action_digest(op: OperationKind, pool_id: &str) -> String {
     )
 }
 
+/// Btrfs 在线扩容的规范化计划与摘要。
+#[must_use]
+pub fn storage_btrfs_device_add_plan(pool_id: &str, device: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": OperationKind::BtrfsDeviceAdd.as_str(),
+        "device": device.trim(),
+        "pool_id": pool_id.trim(),
+    })
+}
+
+#[must_use]
+pub fn storage_btrfs_device_add_digest(pool_id: &str, device: &str) -> String {
+    operation_digest(
+        OperationKind::BtrfsDeviceAdd,
+        &storage_pool_id_target(pool_id),
+        &storage_btrfs_device_add_plan(pool_id, device),
+    )
+}
+
 /// 销毁文件系统的授权摘要。
 #[must_use]
 pub fn storage_pool_destroy_digest(pool_id: &str, name: &str) -> String {
@@ -1398,6 +1421,21 @@ pub struct StorageScrubParams {
     pub pool_id: String,
     pub fs_uuid: String,
     pub mount_path: String,
+}
+
+/// Btrfs 在线扩容：向已挂载的多设备 Btrfs 文件系统添加一块新设备。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageBtrfsDeviceAddParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub pool_id: String,
+    pub pool_name: String,
+    pub fs_uuid: String,
+    pub mount_path: String,
+    pub device: StorageDeviceId,
+    /// 现有成员，用于 Helper 独立校验新设备不是已有成员。
+    #[serde(default)]
+    pub existing_devices: Vec<StorageDeviceId>,
 }
 
 /// 销毁文件系统：`storage_destroy_pool`（不等于删除管理记录）。
@@ -2390,7 +2428,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 47);
+        assert_eq!(KNOWN_METHODS.len(), 48);
     }
 
     #[test]
@@ -2606,6 +2644,17 @@ mod storage_rpc_tests {
                 fs_uuid: "11111111-2222-3333-4444-555555555555".to_owned(),
                 mount_path: "/mnt/media".to_owned(),
             })),
+            Request::new(RpcRequest::StorageBtrfsDeviceAdd(
+                StorageBtrfsDeviceAddParams {
+                    ticket: ticket_use(OperationKind::BtrfsDeviceAdd, "pool/uuid", "digest"),
+                    pool_id: "22222222-2222-3333-4444-555555555555".to_owned(),
+                    pool_name: "media".to_owned(),
+                    fs_uuid: "11111111-1111-1111-1111-555555555555".to_owned(),
+                    mount_path: "/mnt/media".to_owned(),
+                    device: StorageDeviceId::by_id("ata-new"),
+                    existing_devices: vec![StorageDeviceId::by_id("ata-a")],
+                },
+            )),
             Request::new(RpcRequest::StorageDestroyPool(StorageDestroyPoolParams {
                 ticket: ticket_use(OperationKind::StoragePoolDestroy, "pool/uuid", "digest"),
                 pool_id: "22222222-2222-3333-4444-555555555555".to_owned(),
