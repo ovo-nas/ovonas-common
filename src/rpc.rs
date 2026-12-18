@@ -163,6 +163,7 @@ pub enum RpcRequest {
     StorageMount(StorageMountParams),
     StorageUnmount(StorageUnmountParams),
     StorageAutoUnmount(StorageAutoUnmountParams),
+    StorageAutoMount(StorageAutoMountParams),
     StorageScrub(StorageScrubParams),
     StorageBtrfsDeviceAdd(StorageBtrfsDeviceAddParams),
     StorageDestroyPool(StorageDestroyPoolParams),
@@ -216,6 +217,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "storage_mount",
     "storage_unmount",
     "storage_auto_unmount",
+    "storage_auto_mount",
     "storage_scrub",
     "storage_btrfs_device_add",
     "storage_destroy_pool",
@@ -298,6 +300,7 @@ impl RpcRequest {
             Self::StorageMount(_) => "storage_mount",
             Self::StorageUnmount(_) => "storage_unmount",
             Self::StorageAutoUnmount(_) => "storage_auto_unmount",
+            Self::StorageAutoMount(_) => "storage_auto_mount",
             Self::StorageScrub(_) => "storage_scrub",
             Self::StorageBtrfsDeviceAdd(_) => "storage_btrfs_device_add",
             Self::StorageDestroyPool(_) => "storage_destroy_pool",
@@ -1413,6 +1416,18 @@ pub struct StorageAutoUnmountParams {
     pub mount_path: String,
 }
 
+/// Core 启动时自动挂载上次处于在线状态的存储池（内部 RPC，不需要用户票据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageAutoMountParams {
+    pub pool_id: String,
+    pub pool_name: String,
+    pub filesystem: StorageFilesystem,
+    pub fs_uuid: String,
+    pub mount_path: String,
+    #[serde(default)]
+    pub devices: Vec<StorageDeviceId>,
+}
+
 /// Btrfs scrub：`storage_scrub`（票据类型复用 `storage.filesystem.check`）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageScrubParams {
@@ -2428,7 +2443,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 48);
+        assert_eq!(KNOWN_METHODS.len(), 49);
     }
 
     #[test]
