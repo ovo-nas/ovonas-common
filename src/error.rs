@@ -59,6 +59,7 @@ pub mod codes {
     pub const USERNAME_TAKEN: &str = "user.username_taken";
     pub const USER_DISABLED: &str = "user.disabled";
     pub const USER_LAST_ADMIN: &str = "user.last_administrator";
+    pub const USER_SUPER_ADMIN_PROTECTED: &str = "user.super_admin_protected";
     pub const GROUP_NOT_FOUND: &str = "group.not_found";
     pub const GROUP_NAME_TAKEN: &str = "group.name_taken";
     pub const GROUP_MEMBER_EXISTS: &str = "group.member_exists";
