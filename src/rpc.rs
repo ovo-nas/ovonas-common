@@ -156,6 +156,8 @@ pub enum RpcRequest {
     LinuxUserSync(LinuxUserSyncParams),
     /// 删除 ovoNAS 用户对应的 Linux 系统账号（userdel/groupdel）。
     LinuxUserDelete(LinuxUserDeleteParams),
+    /// 查询宿主机下一个可用的 Linux UID/GID（供创建用户自动分配）。
+    LinuxUserNextIds(LinuxUserNextIdsParams),
     // ---- 共享：SMB/NFS 配置应用（WebDAV/FTP 在 Core 内运行）----
     SmbApply(SmbApplyParams),
     NfsApply(NfsApplyParams),
@@ -220,6 +222,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "linux_user_ensure",
     "linux_user_sync",
     "linux_user_delete",
+    "linux_user_next_ids",
     "smb_apply",
     "nfs_apply",
     "smb_set_password",
@@ -308,6 +311,7 @@ impl RpcRequest {
             Self::LinuxUserEnsure(_) => "linux_user_ensure",
             Self::LinuxUserSync(_) => "linux_user_sync",
             Self::LinuxUserDelete(_) => "linux_user_delete",
+            Self::LinuxUserNextIds(_) => "linux_user_next_ids",
             Self::SmbApply(_) => "smb_apply",
             Self::NfsApply(_) => "nfs_apply",
             Self::SmbSetPassword(_) => "smb_set_password",
@@ -456,6 +460,7 @@ pub enum RpcResult {
     UserAuthenticated(UserAuthResult),
     UserPasswordChanged(UserPasswordResult),
     LinuxUser(LinuxUserResult),
+    LinuxUserIds(LinuxUserIdsResult),
     Smb(SmbApplyResult),
     Nfs(NfsApplyResult),
     SmbPassword(SmbPasswordResult),
@@ -743,6 +748,19 @@ pub struct IdentityPutParams {
     pub entry: IdentityEntry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<TicketUse>,
+}
+
+/// 查询下一个可用 Linux UID/GID 参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxUserNextIdsParams {
+    pub start: u32,
+}
+
+/// 可用的 Linux UID/GID（两者相同且均未被占用）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinuxUserIdsResult {
+    pub uid: u32,
+    pub gid: u32,
 }
 
 /// 创建/确认 Linux 系统账号参数。
@@ -2538,7 +2556,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 54);
+        assert_eq!(KNOWN_METHODS.len(), 55);
     }
 
     #[test]
