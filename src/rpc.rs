@@ -158,6 +158,8 @@ pub enum RpcRequest {
     LinuxUserDelete(LinuxUserDeleteParams),
     /// 查询宿主机下一个可用的 Linux UID/GID（供创建用户自动分配）。
     LinuxUserNextIds(LinuxUserNextIdsParams),
+    /// 校验首次安装令牌（root 0600 的 /var/lib/ovonas/setup-token）。
+    SetupTokenVerify(SetupTokenVerifyParams),
     // ---- 共享：SMB/NFS 配置应用（WebDAV/FTP 在 Core 内运行）----
     SmbApply(SmbApplyParams),
     NfsApply(NfsApplyParams),
@@ -223,6 +225,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "linux_user_sync",
     "linux_user_delete",
     "linux_user_next_ids",
+    "setup_token_verify",
     "smb_apply",
     "nfs_apply",
     "smb_set_password",
@@ -312,6 +315,7 @@ impl RpcRequest {
             Self::LinuxUserSync(_) => "linux_user_sync",
             Self::LinuxUserDelete(_) => "linux_user_delete",
             Self::LinuxUserNextIds(_) => "linux_user_next_ids",
+            Self::SetupTokenVerify(_) => "setup_token_verify",
             Self::SmbApply(_) => "smb_apply",
             Self::NfsApply(_) => "nfs_apply",
             Self::SmbSetPassword(_) => "smb_set_password",
@@ -461,6 +465,7 @@ pub enum RpcResult {
     UserPasswordChanged(UserPasswordResult),
     LinuxUser(LinuxUserResult),
     LinuxUserIds(LinuxUserIdsResult),
+    SetupToken(SetupTokenResult),
     Smb(SmbApplyResult),
     Nfs(NfsApplyResult),
     SmbPassword(SmbPasswordResult),
@@ -748,6 +753,18 @@ pub struct IdentityPutParams {
     pub entry: IdentityEntry,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<TicketUse>,
+}
+
+/// 首次安装令牌校验参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupTokenVerifyParams {
+    pub token: String,
+}
+
+/// 首次安装令牌校验结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetupTokenResult {
+    pub valid: bool,
 }
 
 /// 查询下一个可用 Linux UID/GID 参数。
@@ -1919,6 +1936,9 @@ pub struct FileWriteOpenResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileWriteChunkParams {
     pub session_id: String,
+    /// 发起该会话的 ovoNAS 用户 id；会话分块/关闭必须与打开者一致。
+    #[serde(default)]
+    pub user_id: i64,
     pub offset: u64,
     /// base64 编码的文件内容。
     pub data: String,
@@ -1935,11 +1955,17 @@ pub struct FileWriteChunkResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileWriteCloseParams {
     pub session_id: String,
+    /// 发起该会话的 ovoNAS 用户 id；会话分块/关闭必须与打开者一致。
+    #[serde(default)]
+    pub user_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileWriteAbortParams {
     pub session_id: String,
+    /// 发起该会话的 ovoNAS 用户 id；会话分块/关闭必须与打开者一致。
+    #[serde(default)]
+    pub user_id: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1962,6 +1988,9 @@ pub struct FileReadOpenResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileReadChunkParams {
     pub session_id: String,
+    /// 发起该会话的 ovoNAS 用户 id；会话分块/关闭必须与打开者一致。
+    #[serde(default)]
+    pub user_id: i64,
     pub offset: u64,
     pub len: u32,
 }
@@ -1975,6 +2004,9 @@ pub struct FileReadChunkResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileReadCloseParams {
     pub session_id: String,
+    /// 发起该会话的 ovoNAS 用户 id；会话分块/关闭必须与打开者一致。
+    #[serde(default)]
+    pub user_id: i64,
 }
 
 /// 重命名/移动（同一存储池内）。
@@ -2556,7 +2588,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 55);
+        assert_eq!(KNOWN_METHODS.len(), 56);
     }
 
     #[test]

@@ -221,9 +221,9 @@ impl Default for SharesConfig {
     fn default() -> Self {
         Self {
             webdav_enabled: false,
-            webdav_bind: "0.0.0.0:8080".to_owned(),
+            webdav_bind: "127.0.0.1:8080".to_owned(),
             ftp_enabled: false,
-            ftp_bind: "0.0.0.0:2121".to_owned(),
+            ftp_bind: "127.0.0.1:2121".to_owned(),
             smb_enabled: false,
             smb_workgroup: "WORKGROUP".to_owned(),
             smb_config_dir: PathBuf::from("/etc/samba/ovonas.d"),
@@ -261,6 +261,9 @@ pub struct WebConfig {
     pub dist_dir: PathBuf,
     /// 开发模式下允许的跨域来源；生产环境应留空并同源部署。
     pub dev_origins: Vec<String>,
+    /// 仅开发/测试：Helper 配置写回不可用时允许 Core 本地写 config.toml。
+    /// 生产环境必须保持 false，避免绕过 Helper 校验与审计。
+    pub allow_local_settings_fallback: bool,
 }
 
 impl Default for WebConfig {
@@ -268,6 +271,7 @@ impl Default for WebConfig {
         Self {
             dist_dir: PathBuf::from("/usr/lib/ovonas/web"),
             dev_origins: Vec::new(),
+            allow_local_settings_fallback: false,
         }
     }
 }

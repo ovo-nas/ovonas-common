@@ -20,6 +20,7 @@ pub mod codes {
     pub const FORBIDDEN: &str = "auth.forbidden";
     pub const REAUTH_REQUIRED: &str = "auth.reauth_required";
     pub const REAUTH_FAILED: &str = "auth.reauth_failed";
+    pub const SETUP_TOKEN_INVALID: &str = "auth.setup_token_invalid";
     pub const LOCKED: &str = "auth.account_locked";
     pub const CSRF: &str = "auth.csrf_invalid";
 
