@@ -295,11 +295,36 @@ impl Config {
 
     /// 结构性校验；语义校验（例如容器内是否真的存在该路径）留给启动流程。
     pub fn validate(&self) -> Result<(), Error> {
-        if self.server.bind.parse::<std::net::SocketAddr>().is_err() {
-            return Err(Error::Config(format!(
-                "server.bind 必须是 host:port 形式（当前：{}）",
-                self.server.bind
-            )));
+        let server_bind = self
+            .server
+            .bind
+            .parse::<std::net::SocketAddr>()
+            .map_err(|_| {
+                Error::Config(format!(
+                    "server.bind 必须是 host:port 形式（当前：{}）",
+                    self.server.bind
+                ))
+            })?;
+        if !server_bind.ip().is_loopback() && !self.server.tls.enabled {
+            return Err(Error::Config(
+                "server.bind 非回环监听必须启用 [server.tls]（或仅绑定回环并由 HTTPS 反向代理转发）"
+                    .to_owned(),
+            ));
+        }
+        if self.server.tls.enabled {
+            let cert = self.server.tls.certificate.as_ref().ok_or_else(|| {
+                Error::Config("server.tls.enabled=true 时必须配置 certificate".to_owned())
+            })?;
+            let key = self.server.tls.private_key.as_ref().ok_or_else(|| {
+                Error::Config("server.tls.enabled=true 时必须配置 private_key".to_owned())
+            })?;
+            if !cert.is_file() || !key.is_file() {
+                return Err(Error::Config(format!(
+                    "TLS 证书或私钥文件不存在：{} / {}",
+                    cert.display(),
+                    key.display()
+                )));
+            }
         }
         if !self.helper.socket.is_absolute() {
             return Err(Error::Config("helper.socket 必须是绝对路径".to_owned()));
@@ -321,9 +346,16 @@ impl Config {
             ("shares.webdav_bind", &self.shares.webdav_bind),
             ("shares.ftp_bind", &self.shares.ftp_bind),
         ] {
-            if value.parse::<std::net::SocketAddr>().is_err() {
+            let addr = value.parse::<std::net::SocketAddr>().map_err(|_| {
+                Error::Config(format!("{key} 必须是 host:port 形式（当前：{value}）"))
+            })?;
+            let enabled = match key {
+                "shares.webdav_bind" => self.shares.webdav_enabled,
+                _ => self.shares.ftp_enabled,
+            };
+            if enabled && !addr.ip().is_loopback() && !self.server.tls.enabled {
                 return Err(Error::Config(format!(
-                    "{key} 必须是 host:port 形式（当前：{value}）"
+                    "{key} 非回环明文监听被拒绝：请启用 [server.tls] 或仅绑定 127.0.0.1"
                 )));
             }
         }
@@ -372,8 +404,8 @@ mod tests {
 
     #[test]
     fn partial_toml_uses_defaults() {
-        let config = Config::from_toml("[server]\nbind = \"0.0.0.0:443\"\n").expect("解析");
-        assert_eq!(config.server.bind, "0.0.0.0:443");
+        let config = Config::from_toml("[server]\nbind = \"127.0.0.1:9443\"\n").expect("解析");
+        assert_eq!(config.server.bind, "127.0.0.1:9443");
         assert_eq!(config.helper.ticket_ttl_secs, 120);
         assert_eq!(config.storage.pool_root, PathBuf::from("/srv/ovonas-data"));
     }
