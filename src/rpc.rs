@@ -205,6 +205,7 @@ pub enum RpcRequest {
     RuntimePreferencesSetMirrors(RuntimePreferencesSetMirrorsParams),
     RuntimePreferencesSetProxy(RuntimePreferencesSetProxyParams),
     RuntimePreferencesSetService(RuntimePreferencesSetServiceParams),
+    RuntimePreferencesSetStorage(RuntimePreferencesSetStorageParams),
     RuntimeAutostart(RuntimeAutostartParams),
     // ---- P2 存储：只读 ----
     StorageListDevices(StorageListDevicesParams),
@@ -283,6 +284,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "runtime_preferences_set_mirrors",
     "runtime_preferences_set_proxy",
     "runtime_preferences_set_service",
+    "runtime_preferences_set_storage",
     "runtime_autostart",
     "storage_list_devices",
     "storage_create_pool",
@@ -347,6 +349,7 @@ impl RpcRequest {
             Self::RuntimePreferencesSetMirrors(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetProxy(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetService(params) => Some(params.ticket.clone()),
+            Self::RuntimePreferencesSetStorage(params) => Some(params.ticket.clone()),
             Self::FileDelete(params) => Some(params.ticket.clone()),
             Self::FileTrashPurge(params) => Some(params.ticket.clone()),
             Self::FileTrashEmpty(params) => Some(params.ticket.clone()),
@@ -397,6 +400,7 @@ impl RpcRequest {
             Self::RuntimePreferencesSetMirrors(_) => "runtime_preferences_set_mirrors",
             Self::RuntimePreferencesSetProxy(_) => "runtime_preferences_set_proxy",
             Self::RuntimePreferencesSetService(_) => "runtime_preferences_set_service",
+            Self::RuntimePreferencesSetStorage(_) => "runtime_preferences_set_storage",
             Self::RuntimeAutostart(_) => "runtime_autostart",
             Self::StorageListDevices(_) => "storage_list_devices",
             Self::StorageCreatePool(_) => "storage_create_pool",
@@ -1295,6 +1299,12 @@ pub struct RuntimePreferences {
     pub proxy: ProxySettingsView,
     pub service_enabled: bool,
     pub auto_start: bool,
+    /// 选中的存储池 UUID；`None` 表示系统默认位置。
+    #[serde(default)]
+    pub storage_pool_id: Option<String>,
+    /// 当前用户态 Podman graphroot（实际存储路径）。
+    #[serde(default)]
+    pub storage_path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1316,6 +1326,18 @@ pub struct RuntimePreferencesSetServiceParams {
     pub user_id: i64,
     pub service_enabled: bool,
     pub auto_start: bool,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePreferencesSetStorageParams {
+    pub user_id: i64,
+    /// 存储池 UUID；`None` 表示切回系统默认位置。
+    #[serde(default)]
+    pub storage_pool_id: Option<String>,
+    /// 由 Core 从存储池记录解析出的挂载点；Helper 独立校验。
+    #[serde(default)]
+    pub mount_path: Option<String>,
     pub ticket: TicketUse,
 }
 
@@ -2772,6 +2794,16 @@ pub fn runtime_settings_digest(section: &str) -> String {
     )
 }
 
+/// 运行时存储位置切换摘要（绑定目标存储池 ID，防止换池重放）。
+#[must_use]
+pub fn runtime_storage_digest(pool_id: Option<&str>) -> String {
+    operation_digest(
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        &serde_json::json!({ "action": "storage", "pool_id": pool_id }),
+    )
+}
+
 /// 清空审计日志的票据目标、计划与摘要。
 #[must_use]
 pub fn audit_clear_target() -> String {
@@ -3229,7 +3261,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 71);
+        assert_eq!(KNOWN_METHODS.len(), 72);
     }
 
     #[test]
