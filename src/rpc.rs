@@ -53,6 +53,11 @@ pub enum OperationKind {
     ContainerRemove,
     /// 删除用户态 Podman 镜像（必须携带一次性票据）。
     ImageRemove,
+    ContainerCreate,
+    ImagePull,
+    ComposeManage,
+    NetworkManage,
+    RuntimeSettings,
     /// 清空审计日志（只删 Core 审计表与 JSONL 文件）。
     AuditClear,
 }
@@ -90,6 +95,11 @@ impl OperationKind {
             Self::ContainerRestart => "container.restart",
             Self::ContainerRemove => "container.remove",
             Self::ImageRemove => "image.remove",
+            Self::ContainerCreate => "container.create",
+            Self::ImagePull => "image.pull",
+            Self::ComposeManage => "compose.manage",
+            Self::NetworkManage => "network.manage",
+            Self::RuntimeSettings => "runtime.settings",
             Self::AuditClear => "audit.clear",
         }
     }
@@ -185,6 +195,17 @@ pub enum RpcRequest {
     RuntimeContainerAction(RuntimeContainerActionParams),
     RuntimeListImages(RuntimeListImagesParams),
     RuntimeImageRemove(RuntimeImageRemoveParams),
+    RuntimeContainerCreate(RuntimeContainerCreateParams),
+    RuntimeImagePull(RuntimeImagePullParams),
+    RuntimeComposeList(RuntimeComposeListParams),
+    RuntimeComposeAction(RuntimeComposeActionParams),
+    RuntimeNetworkList(RuntimeNetworkListParams),
+    RuntimeNetworkAction(RuntimeNetworkActionParams),
+    RuntimePreferencesGet(RuntimePreferencesGetParams),
+    RuntimePreferencesSetMirrors(RuntimePreferencesSetMirrorsParams),
+    RuntimePreferencesSetProxy(RuntimePreferencesSetProxyParams),
+    RuntimePreferencesSetService(RuntimePreferencesSetServiceParams),
+    RuntimeAutostart(RuntimeAutostartParams),
     // ---- P2 存储：只读 ----
     StorageListDevices(StorageListDevicesParams),
     // ---- P2 存储：高危（必须携带一次性授权）----
@@ -252,6 +273,17 @@ pub const KNOWN_METHODS: &[&str] = &[
     "runtime_container_action",
     "runtime_list_images",
     "runtime_image_remove",
+    "runtime_container_create",
+    "runtime_image_pull",
+    "runtime_compose_list",
+    "runtime_compose_action",
+    "runtime_network_list",
+    "runtime_network_action",
+    "runtime_preferences_get",
+    "runtime_preferences_set_mirrors",
+    "runtime_preferences_set_proxy",
+    "runtime_preferences_set_service",
+    "runtime_autostart",
     "storage_list_devices",
     "storage_create_pool",
     "storage_import_pool",
@@ -308,6 +340,13 @@ impl RpcRequest {
             Self::StorageDiskPartition(params) => Some(params.ticket.clone()),
             Self::RuntimeContainerAction(params) => Some(params.ticket.clone()),
             Self::RuntimeImageRemove(params) => Some(params.ticket.clone()),
+            Self::RuntimeContainerCreate(params) => Some(params.ticket.clone()),
+            Self::RuntimeImagePull(params) => Some(params.ticket.clone()),
+            Self::RuntimeComposeAction(params) => Some(params.ticket.clone()),
+            Self::RuntimeNetworkAction(params) => Some(params.ticket.clone()),
+            Self::RuntimePreferencesSetMirrors(params) => Some(params.ticket.clone()),
+            Self::RuntimePreferencesSetProxy(params) => Some(params.ticket.clone()),
+            Self::RuntimePreferencesSetService(params) => Some(params.ticket.clone()),
             Self::FileDelete(params) => Some(params.ticket.clone()),
             Self::FileTrashPurge(params) => Some(params.ticket.clone()),
             Self::FileTrashEmpty(params) => Some(params.ticket.clone()),
@@ -348,6 +387,17 @@ impl RpcRequest {
             Self::RuntimeContainerAction(_) => "runtime_container_action",
             Self::RuntimeListImages(_) => "runtime_list_images",
             Self::RuntimeImageRemove(_) => "runtime_image_remove",
+            Self::RuntimeContainerCreate(_) => "runtime_container_create",
+            Self::RuntimeImagePull(_) => "runtime_image_pull",
+            Self::RuntimeComposeList(_) => "runtime_compose_list",
+            Self::RuntimeComposeAction(_) => "runtime_compose_action",
+            Self::RuntimeNetworkList(_) => "runtime_network_list",
+            Self::RuntimeNetworkAction(_) => "runtime_network_action",
+            Self::RuntimePreferencesGet(_) => "runtime_preferences_get",
+            Self::RuntimePreferencesSetMirrors(_) => "runtime_preferences_set_mirrors",
+            Self::RuntimePreferencesSetProxy(_) => "runtime_preferences_set_proxy",
+            Self::RuntimePreferencesSetService(_) => "runtime_preferences_set_service",
+            Self::RuntimeAutostart(_) => "runtime_autostart",
             Self::StorageListDevices(_) => "storage_list_devices",
             Self::StorageCreatePool(_) => "storage_create_pool",
             Self::StorageImportPool(_) => "storage_import_pool",
@@ -502,6 +552,14 @@ pub enum RpcResult {
     RuntimeAction(RuntimeActionOutcome),
     RuntimeImages(RuntimeImageList),
     RuntimeImageAction(ImageRemoveOutcome),
+    RuntimeContainerCreated(RuntimeContainerCreated),
+    RuntimeImagePulled(ImagePullOutcome),
+    RuntimeComposeProjects(ComposeProjectList),
+    RuntimeComposeAction(ComposeOutcome),
+    RuntimeNetworks(RuntimeNetworkList),
+    RuntimeNetworkAction(NetworkOutcome),
+    RuntimePreferences(RuntimePreferences),
+    RuntimeAutostart(AutostartOutcome),
     StorageDevices(StorageDeviceList),
     StorageOperation(StorageOperationOutcome),
     File(FileOperationResult),
@@ -1020,6 +1078,257 @@ pub struct ImageRemoveOutcome {
     pub message: Option<String>,
 }
 
+// ---- 容器创建 / 镜像拉取 / Compose / 网络 / 偏好设置 ----
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeContainerCreateParams {
+    pub user_id: i64,
+    pub ticket: TicketUse,
+    pub name: String,
+    pub image: String,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub env: Vec<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    pub restart: String,
+    #[serde(default)]
+    pub autostart: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeContainerCreated {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeImagePullParams {
+    pub user_id: i64,
+    pub ticket: TicketUse,
+    pub image: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePullOutcome {
+    pub image: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeComposeListParams {
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeProject {
+    pub name: String,
+    /// `running` / `partial` / `stopped`
+    pub status: String,
+    pub containers_total: u32,
+    pub containers_running: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeProjectList {
+    pub items: Vec<ComposeProject>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ComposeAction {
+    Up,
+    Start,
+    Stop,
+    Restart,
+    Down,
+    Remove,
+}
+
+impl ComposeAction {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Down => "down",
+            Self::Remove => "remove",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "up" => Some(Self::Up),
+            "start" => Some(Self::Start),
+            "stop" => Some(Self::Stop),
+            "restart" => Some(Self::Restart),
+            "down" => Some(Self::Down),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeComposeActionParams {
+    pub user_id: i64,
+    pub project: String,
+    pub action: ComposeAction,
+    /// `up` 时可附带新建/覆盖的 compose.yaml 内容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<String>,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposeOutcome {
+    pub project: String,
+    pub action: ComposeAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeNetworkListParams {
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeNetwork {
+    pub id: String,
+    pub name: String,
+    pub driver: String,
+    #[serde(default)]
+    pub subnets: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeNetworkList {
+    pub items: Vec<RuntimeNetwork>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkAction {
+    Create,
+    Remove,
+}
+
+impl NetworkAction {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "create",
+            Self::Remove => "remove",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "create" => Some(Self::Create),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeNetworkActionParams {
+    pub user_id: i64,
+    pub action: NetworkAction,
+    pub name: String,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkOutcome {
+    pub name: String,
+    pub action: NetworkAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePreferencesGetParams {
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxySettingsInput {
+    pub enabled: bool,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub username: String,
+    /// `None` 表示保持原密码；`Some("")` 清除密码。
+    #[serde(default)]
+    pub password: Option<SecretString>,
+    #[serde(default)]
+    pub no_proxy: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySettingsView {
+    pub enabled: bool,
+    pub server: String,
+    pub username: String,
+    pub has_password: bool,
+    pub no_proxy: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePreferences {
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    pub proxy: ProxySettingsView,
+    pub service_enabled: bool,
+    pub auto_start: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePreferencesSetMirrorsParams {
+    pub user_id: i64,
+    pub mirrors: Vec<String>,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimePreferencesSetProxyParams {
+    pub user_id: i64,
+    pub proxy: ProxySettingsInput,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimePreferencesSetServiceParams {
+    pub user_id: i64,
+    pub service_enabled: bool,
+    pub auto_start: bool,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeAutostartParams {
+    pub user_id: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutostartOutcome {
+    pub started: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposeStatus {
     pub installed: bool,
@@ -1059,7 +1368,7 @@ pub struct RuntimeStatus {
 }
 
 /// 容器条目（§7.3）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContainerInfo {
     pub id: String,
     pub name: String,
@@ -1071,14 +1380,38 @@ pub struct ContainerInfo {
     pub ports: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
-    /// 是否带 `ovonas.managed=true` 标签（只有托管容器允许生命周期操作）。
+    /// 是否带 `ovonas.managed=true` 标签（ovoNAS 创建/托管的服务容器）。
     #[serde(default)]
     pub managed: bool,
+    /// Compose 项目名（可来自 `com.docker.compose.project` / `io.podman.compose.project`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Compose 服务名。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// 容器使用的镜像 ID。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_id: Option<String>,
+    /// 是否带 `ovonas.autostart=true` 标签（开机自动启动）。
+    #[serde(default)]
+    pub autostart: bool,
+    /// 实时资源快照（`podman stats --no-stream`；读取失败时缺省）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<ContainerStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ContainerStats {
+    pub cpu_percent: f64,
+    pub memory_bytes: u64,
+    pub memory_limit_bytes: u64,
+    pub net_rx_bytes: u64,
+    pub net_tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContainerList {
     pub items: Vec<ContainerInfo>,
 }
@@ -2355,6 +2688,90 @@ pub fn image_remove_digest(image_id: &str) -> String {
     )
 }
 
+/// 创建容器的规范化计划/摘要；前端与 Helper 必须使用同一字段名与顺序。
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn container_create_plan(
+    name: &str,
+    image: &str,
+    ports: &[String],
+    env: &[String],
+    volumes: &[String],
+    command: &[String],
+    restart: &str,
+    autostart: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "action": "create",
+        "autostart": autostart,
+        "command": command,
+        "env": env,
+        "image": image,
+        "name": name,
+        "ports": ports,
+        "restart": restart,
+        "volumes": volumes,
+    })
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn container_create_digest(
+    name: &str,
+    image: &str,
+    ports: &[String],
+    env: &[String],
+    volumes: &[String],
+    command: &[String],
+    restart: &str,
+    autostart: bool,
+) -> String {
+    operation_digest(
+        OperationKind::ContainerCreate,
+        name,
+        &container_create_plan(
+            name, image, ports, env, volumes, command, restart, autostart,
+        ),
+    )
+}
+
+#[must_use]
+pub fn image_pull_digest(image: &str) -> String {
+    operation_digest(
+        OperationKind::ImagePull,
+        image,
+        &serde_json::json!({ "action": "pull", "image": image }),
+    )
+}
+
+#[must_use]
+pub fn compose_action_digest(action: ComposeAction, project: &str) -> String {
+    operation_digest(
+        OperationKind::ComposeManage,
+        project,
+        &serde_json::json!({ "action": action.as_str(), "project": project }),
+    )
+}
+
+#[must_use]
+pub fn network_action_digest(action: NetworkAction, name: &str) -> String {
+    operation_digest(
+        OperationKind::NetworkManage,
+        name,
+        &serde_json::json!({ "action": action.as_str(), "name": name }),
+    )
+}
+
+/// 运行时偏好设置摘要：`section` 为 `mirrors` / `proxy` / `service`。
+#[must_use]
+pub fn runtime_settings_digest(section: &str) -> String {
+    operation_digest(
+        OperationKind::RuntimeSettings,
+        "runtime/preferences",
+        &serde_json::json!({ "action": section }),
+    )
+}
+
 /// 清空审计日志的票据目标、计划与摘要。
 #[must_use]
 pub fn audit_clear_target() -> String {
@@ -2812,7 +3229,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 60);
+        assert_eq!(KNOWN_METHODS.len(), 71);
     }
 
     #[test]

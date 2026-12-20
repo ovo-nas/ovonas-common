@@ -100,6 +100,14 @@ pub mod codes {
     pub const RUNTIME_CONTAINER_UNMANAGED: &str = "runtime.container_unmanaged";
     /// 用户态根目录/从属 UID(GID) 准备失败。
     pub const RUNTIME_ROOTLESS_SETUP: &str = "runtime.rootless_setup";
+    /// 当前用户的容器管理服务已停用。
+    pub const RUNTIME_DISABLED: &str = "runtime.service_disabled";
+    /// 镜像仓库/加速源网络不可达。
+    pub const RUNTIME_REGISTRY_UNAVAILABLE: &str = "runtime.registry_unavailable";
+    /// Compose 项目不存在。
+    pub const RUNTIME_COMPOSE_NOT_FOUND: &str = "runtime.compose_not_found";
+    /// Podman 网络不存在。
+    pub const RUNTIME_NETWORK_NOT_FOUND: &str = "runtime.network_not_found";
 }
 
 /// 面向客户端的结构化错误。
