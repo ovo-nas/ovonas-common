@@ -22,6 +22,7 @@ pub struct Config {
     pub storage: StorageConfig,
     pub shares: SharesConfig,
     pub apps: AppsConfig,
+    pub runtime: RuntimeConfig,
     pub web: WebConfig,
 }
 
@@ -254,6 +255,31 @@ impl Default for AppsConfig {
     }
 }
 
+/// 用户态 Podman 运行时路径（Helper 以映射 Linux 用户执行）。
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct RuntimeConfig {
+    /// 每个用户独立的 rootless 存储根目录（`<state_dir>/<uid>`）。
+    pub state_dir: PathBuf,
+    /// 每个用户独立的 `XDG_RUNTIME_DIR` 根目录（`<run_dir>/<uid>`）。
+    pub run_dir: PathBuf,
+    /// 用户态从属 UID 映射文件（由 Helper 按需补充范围）。
+    pub subuid_file: PathBuf,
+    /// 用户态从属 GID 映射文件。
+    pub subgid_file: PathBuf,
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            state_dir: PathBuf::from("/var/lib/ovonas-runtime"),
+            run_dir: PathBuf::from("/run/ovonas-runtime"),
+            subuid_file: PathBuf::from("/etc/subuid"),
+            subgid_file: PathBuf::from("/etc/subgid"),
+        }
+    }
+}
+
 /// 前端静态资源（§21.4：随 Core 发布）。
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
@@ -363,6 +389,16 @@ impl Config {
             return Err(Error::Config(
                 "apps.catalog_dir 与 apps.apps_dir 必须是绝对路径".to_owned(),
             ));
+        }
+        for (key, path) in [
+            ("runtime.state_dir", &self.runtime.state_dir),
+            ("runtime.run_dir", &self.runtime.run_dir),
+            ("runtime.subuid_file", &self.runtime.subuid_file),
+            ("runtime.subgid_file", &self.runtime.subgid_file),
+        ] {
+            if !path.is_absolute() {
+                return Err(Error::Config(format!("{key} 必须是绝对路径")));
+            }
         }
         if self.shares.smb_enabled && !self.shares.smb_config_dir.is_absolute() {
             return Err(Error::Config(

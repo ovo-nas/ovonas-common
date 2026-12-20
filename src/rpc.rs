@@ -46,6 +46,13 @@ pub enum OperationKind {
     GroupCreate,
     GroupDelete,
     RuntimeInstall,
+    /// 用户态 Podman 容器生命周期操作（必须携带一次性票据）。
+    ContainerStart,
+    ContainerStop,
+    ContainerRestart,
+    ContainerRemove,
+    /// 删除用户态 Podman 镜像（必须携带一次性票据）。
+    ImageRemove,
     /// 清空审计日志（只删 Core 审计表与 JSONL 文件）。
     AuditClear,
 }
@@ -78,6 +85,11 @@ impl OperationKind {
             Self::GroupCreate => "group.create",
             Self::GroupDelete => "group.delete",
             Self::RuntimeInstall => "runtime.install",
+            Self::ContainerStart => "container.start",
+            Self::ContainerStop => "container.stop",
+            Self::ContainerRestart => "container.restart",
+            Self::ContainerRemove => "container.remove",
+            Self::ImageRemove => "image.remove",
             Self::AuditClear => "audit.clear",
         }
     }
@@ -169,6 +181,10 @@ pub enum RpcRequest {
     // ---- P4 运行时（只读探测）----
     GetRuntimeStatus(GetRuntimeStatusParams),
     RuntimeListContainers(RuntimeListContainersParams),
+    RuntimeContainerLogs(RuntimeContainerLogsParams),
+    RuntimeContainerAction(RuntimeContainerActionParams),
+    RuntimeListImages(RuntimeListImagesParams),
+    RuntimeImageRemove(RuntimeImageRemoveParams),
     // ---- P2 存储：只读 ----
     StorageListDevices(StorageListDevicesParams),
     // ---- P2 存储：高危（必须携带一次性授权）----
@@ -232,6 +248,10 @@ pub const KNOWN_METHODS: &[&str] = &[
     "config_patch",
     "get_runtime_status",
     "runtime_list_containers",
+    "runtime_container_logs",
+    "runtime_container_action",
+    "runtime_list_images",
+    "runtime_image_remove",
     "storage_list_devices",
     "storage_create_pool",
     "storage_import_pool",
@@ -286,6 +306,8 @@ impl RpcRequest {
             Self::StorageDestroyPool(params) => Some(params.ticket.clone()),
             Self::StorageWipeDevice(params) => Some(params.ticket.clone()),
             Self::StorageDiskPartition(params) => Some(params.ticket.clone()),
+            Self::RuntimeContainerAction(params) => Some(params.ticket.clone()),
+            Self::RuntimeImageRemove(params) => Some(params.ticket.clone()),
             Self::FileDelete(params) => Some(params.ticket.clone()),
             Self::FileTrashPurge(params) => Some(params.ticket.clone()),
             Self::FileTrashEmpty(params) => Some(params.ticket.clone()),
@@ -322,6 +344,10 @@ impl RpcRequest {
             Self::ConfigPatch(_) => "config_patch",
             Self::GetRuntimeStatus(_) => "get_runtime_status",
             Self::RuntimeListContainers(_) => "runtime_list_containers",
+            Self::RuntimeContainerLogs(_) => "runtime_container_logs",
+            Self::RuntimeContainerAction(_) => "runtime_container_action",
+            Self::RuntimeListImages(_) => "runtime_list_images",
+            Self::RuntimeImageRemove(_) => "runtime_image_remove",
             Self::StorageListDevices(_) => "storage_list_devices",
             Self::StorageCreatePool(_) => "storage_create_pool",
             Self::StorageImportPool(_) => "storage_import_pool",
@@ -472,6 +498,10 @@ pub enum RpcResult {
     Config(Box<ConfigPatchResult>),
     RuntimeStatus(RuntimeStatus),
     RuntimeContainers(ContainerList),
+    RuntimeLogs(ContainerLogs),
+    RuntimeAction(RuntimeActionOutcome),
+    RuntimeImages(RuntimeImageList),
+    RuntimeImageAction(ImageRemoveOutcome),
     StorageDevices(StorageDeviceList),
     StorageOperation(StorageOperationOutcome),
     File(FileOperationResult),
@@ -862,13 +892,133 @@ pub struct IdentityRemoveParams {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityListParams {}
 
-/// `get_runtime_status` 参数（无）。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GetRuntimeStatusParams {}
+/// `get_runtime_status` 参数：Helper 按 `user_id` 解析映射的 Linux 账号，
+/// 以该用户的 rootless 命名空间执行探测。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetRuntimeStatusParams {
+    pub user_id: i64,
+}
 
-/// `runtime_list_containers` 参数（无）。
+/// `runtime_list_containers` 参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeListContainersParams {
+    pub user_id: i64,
+}
+
+/// 用户态 Podman 非破坏性读取（容器日志）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeContainerLogsParams {
+    pub user_id: i64,
+    pub container_id: String,
+}
+
+/// 容器生命周期操作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerAction {
+    Start,
+    Stop,
+    Restart,
+    Remove,
+}
+
+impl ContainerAction {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+            Self::Remove => "remove",
+        }
+    }
+
+    #[must_use]
+    pub fn operation_kind(self) -> OperationKind {
+        match self {
+            Self::Start => OperationKind::ContainerStart,
+            Self::Stop => OperationKind::ContainerStop,
+            Self::Restart => OperationKind::ContainerRestart,
+            Self::Remove => OperationKind::ContainerRemove,
+        }
+    }
+
+    /// 解析用户/前端传入的动作字符串。
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "start" => Some(Self::Start),
+            "stop" => Some(Self::Stop),
+            "restart" => Some(Self::Restart),
+            "remove" => Some(Self::Remove),
+            _ => None,
+        }
+    }
+}
+
+/// `runtime_container_action` 参数：必须携带绑定容器 ID 与动作的一次性票据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeContainerActionParams {
+    pub user_id: i64,
+    pub container_id: String,
+    pub action: ContainerAction,
+    pub ticket: TicketUse,
+}
+
+/// 容器日志结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContainerLogs {
+    pub container_id: String,
+    pub logs: String,
+    pub truncated: bool,
+}
+
+/// 容器生命周期操作结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeActionOutcome {
+    pub container_id: String,
+    pub action: ContainerAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// 用户态 Podman 镜像列表参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeListImagesParams {
+    pub user_id: i64,
+}
+
+/// 用户态 Podman 镜像条目。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeImageInfo {
+    pub id: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuntimeListContainersParams {}
+pub struct RuntimeImageList {
+    pub items: Vec<RuntimeImageInfo>,
+}
+
+/// 删除镜像参数（必须携带绑定镜像 ID 的一次性票据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeImageRemoveParams {
+    pub user_id: i64,
+    pub image_id: String,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRemoveOutcome {
+    pub image_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComposeStatus {
@@ -880,17 +1030,28 @@ pub struct ComposeStatus {
 /// 容器运行时状态（§7.2 / §7.3）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeStatus {
-    /// `docker` / `podman` / `None`。
+    /// 固定为 `podman`（v1 只支持 Podman 用户态）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<String>,
     pub installed: bool,
+    /// 用户态 Podman 可正常执行且不是 rootful。
     pub running: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<ComposeStatus>,
+    /// 用户态 Podman 没有守护进程 socket，因此永远为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub socket_path: Option<String>,
+    /// rootless 用户存储目录（`$HOME/.local/share/containers/storage`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -910,6 +1071,9 @@ pub struct ContainerInfo {
     pub ports: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
+    /// 是否带 `ovonas.managed=true` 标签（只有托管容器允许生命周期操作）。
+    #[serde(default)]
+    pub managed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
 }
@@ -1022,7 +1186,7 @@ pub enum DependencyClass {
     Optional,
     /// 建议安装，缺失时给出提示。
     Recommended,
-    /// 检测到互斥/冲突的组件（例如同时存在 docker 与 podman 运行时）。
+    /// 检测到互斥/冲突的组件（保留给未来能力探测；当前不启用 Docker）。
     Conflict,
 }
 
@@ -2131,6 +2295,66 @@ pub fn operation_digest(op: OperationKind, target: &str, plan: &serde_json::Valu
     to_hex(&hasher.finalize())
 }
 
+/// 容器 ID 必须是完整的 64 位小写十六进制（Podman 容器 ID）。
+#[must_use]
+pub fn is_valid_container_id(container_id: &str) -> bool {
+    container_id.len() == 64
+        && container_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// 容器生命周期票据的规范目标。
+#[must_use]
+pub fn container_action_target(container_id: &str) -> String {
+    container_id.to_owned()
+}
+
+/// 容器生命周期票据的规范计划（前端与 Helper 必须一致）。
+#[must_use]
+pub fn container_action_plan(action: ContainerAction, container_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": action.as_str(),
+        "container_id": container_id,
+    })
+}
+
+/// 容器生命周期操作摘要。
+#[must_use]
+pub fn container_action_digest(action: ContainerAction, container_id: &str) -> String {
+    operation_digest(
+        action.operation_kind(),
+        &container_action_target(container_id),
+        &container_action_plan(action, container_id),
+    )
+}
+
+/// 容器/镜像对象 ID 必须是完整的 64 位小写十六进制。
+#[must_use]
+pub fn is_valid_image_id(image_id: &str) -> bool {
+    is_valid_container_id(image_id)
+}
+
+/// 删除镜像的规范目标与摘要（前端与 Helper 使用同一规则）。
+#[must_use]
+pub fn image_remove_target(image_id: &str) -> String {
+    image_id.to_owned()
+}
+
+#[must_use]
+pub fn image_remove_plan(image_id: &str) -> serde_json::Value {
+    serde_json::json!({ "action": "remove", "image_id": image_id })
+}
+
+#[must_use]
+pub fn image_remove_digest(image_id: &str) -> String {
+    operation_digest(
+        OperationKind::ImageRemove,
+        &image_remove_target(image_id),
+        &image_remove_plan(image_id),
+    )
+}
+
 /// 清空审计日志的票据目标、计划与摘要。
 #[must_use]
 pub fn audit_clear_target() -> String {
@@ -2588,7 +2812,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 56);
+        assert_eq!(KNOWN_METHODS.len(), 60);
     }
 
     #[test]

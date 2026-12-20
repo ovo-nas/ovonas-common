@@ -86,6 +86,20 @@ pub mod codes {
     pub const RUNTIME_UNSUPPORTED: &str = "runtime.install_unsupported";
     /// 当前版本尚未启用应用部署（Compose 执行器待补）。
     pub const APP_INSTALL_UNSUPPORTED: &str = "app.install_unsupported";
+    /// 未检测到 Podman 可执行文件。
+    pub const RUNTIME_NOT_INSTALLED: &str = "runtime.not_installed";
+    /// Podman 命令失败或用户态环境不可用。
+    pub const RUNTIME_UNAVAILABLE: &str = "runtime.unavailable";
+    /// Podman 命令执行失败（退出码非 0）。
+    pub const RUNTIME_COMMAND_FAILED: &str = "runtime.command_failed";
+    /// 目标容器不存在或不属于当前用户的用户态命名空间。
+    pub const RUNTIME_CONTAINER_NOT_FOUND: &str = "runtime.container_not_found";
+    /// 目标镜像不存在或不属于当前用户的用户态命名空间。
+    pub const RUNTIME_IMAGE_NOT_FOUND: &str = "runtime.image_not_found";
+    /// 目标容器不是 ovoNAS 管理的容器，拒绝执行变更操作。
+    pub const RUNTIME_CONTAINER_UNMANAGED: &str = "runtime.container_unmanaged";
+    /// 用户态根目录/从属 UID(GID) 准备失败。
+    pub const RUNTIME_ROOTLESS_SETUP: &str = "runtime.rootless_setup";
 }
 
 /// 面向客户端的结构化错误。
