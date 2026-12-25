@@ -60,6 +60,8 @@ pub enum OperationKind {
     RuntimeSettings,
     /// 清空审计日志（只删 Core 审计表与 JSONL 文件）。
     AuditClear,
+    /// 修改审计归档策略或手动触发归档。
+    AuditArchive,
 }
 
 impl OperationKind {
@@ -101,6 +103,7 @@ impl OperationKind {
             Self::NetworkManage => "network.manage",
             Self::RuntimeSettings => "runtime.settings",
             Self::AuditClear => "audit.clear",
+            Self::AuditArchive => "audit.archive",
         }
     }
 }
@@ -2808,6 +2811,30 @@ pub fn audit_clear_digest() -> String {
         OperationKind::AuditClear,
         &audit_clear_target(),
         &audit_clear_plan(),
+    )
+}
+
+/// 审计归档的票据目标、计划与摘要。
+#[must_use]
+pub fn audit_archive_target() -> String {
+    "audit/archive".to_owned()
+}
+
+#[must_use]
+pub fn audit_archive_policy_digest() -> String {
+    operation_digest(
+        OperationKind::AuditArchive,
+        &audit_archive_target(),
+        &serde_json::json!({ "action": "audit.archive.policy" }),
+    )
+}
+
+#[must_use]
+pub fn audit_archive_run_digest() -> String {
+    operation_digest(
+        OperationKind::AuditArchive,
+        &audit_archive_target(),
+        &serde_json::json!({ "action": "audit.archive.run" }),
     )
 }
 
