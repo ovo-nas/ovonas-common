@@ -12,11 +12,12 @@ ovoNAS 共享契约 crate：配置、错误模型、RPC 消息、任务/审计/�
 - `secret`：`SecretString`（不参与 Debug/日志）。
 - `audit`：`AuditEvent`、`AuditSource`、`AuditOutcome`、`Actor`。
 - `auth`：角色与权限矩阵（RBAC）。
+- `app`：商店应用项目名映射、部署/卸载摘要与 Compose 安全子集校验。
 - `task`：任务状态与状态机常量。
 - `rpc`：
-  - 74 个 `KNOWN_METHODS` 的请求/响应契约：系统、认证、票据、身份、共享、配置、运行时、存储、文件与回收站；
+  - 74 个 `KNOWN_METHODS` 的请求/响应契约：系统、认证、票据、身份、共享、配置、运行时、应用部署、存储、文件与回收站；
   - 票据签名数据、`TicketUse`、`operation_digest`（规范化 JSON + SHA-256）；
-  - 存储计划摘要助手、Btrfs 设备添加参数/摘要、文件/回收站/批量永久删除/移动清理参数、审计清空操作类型。
+  - 存储计划摘要助手、Btrfs 设备添加参数/摘要、文件/回收站/批量永久删除参数、审计清空/归档操作类型与应用部署摘要。
 
 ## 修改约束
 
