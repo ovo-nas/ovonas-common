@@ -3346,7 +3346,41 @@ mod p1_tests {
                 request.body.method()
             );
         }
+        for method in [
+            "runtime_compose_action",
+            "app_install",
+            "app_update",
+            "app_uninstall",
+            "file_purge",
+        ] {
+            assert!(KNOWN_METHODS.contains(&method), "缺少白名单方法 {method}");
+        }
         assert_eq!(KNOWN_METHODS.len(), 74);
+    }
+
+    #[test]
+    fn audit_archive_digests_bind_target_and_action() {
+        let policy = audit_archive_policy_digest();
+        let run = audit_archive_run_digest();
+        assert_eq!(policy.len(), 64);
+        assert_eq!(run.len(), 64);
+        assert_ne!(policy, run);
+        assert_eq!(
+            policy,
+            operation_digest(
+                OperationKind::AuditArchive,
+                "audit/archive",
+                &serde_json::json!({ "action": "audit.archive.policy" }),
+            )
+        );
+        assert_eq!(
+            run,
+            operation_digest(
+                OperationKind::AuditArchive,
+                "audit/archive",
+                &serde_json::json!({ "action": "audit.archive.run" }),
+            )
+        );
     }
 
     #[test]
@@ -3695,7 +3729,7 @@ mod storage_rpc_tests {
             operation_digest(
                 OperationKind::StoragePoolCreate,
                 "pool/media",
-                &json!({"name": "media", "kind": "create_pool"})
+                &serde_json::json!({"name": "media", "kind": "create_pool"})
             ),
             "键顺序不应影响摘要"
         );
@@ -3712,7 +3746,7 @@ mod storage_rpc_tests {
             operation_digest(
                 OperationKind::Mount,
                 pool_id,
-                &json!({ "pool_id": pool_id, "action": "storage.mount" })
+                &serde_json::json!({ "pool_id": pool_id, "action": "storage.mount" })
             )
         );
         assert_eq!(
@@ -3720,7 +3754,7 @@ mod storage_rpc_tests {
             operation_digest(
                 OperationKind::Unmount,
                 pool_id,
-                &json!({ "pool_id": pool_id, "action": "storage.unmount" })
+                &serde_json::json!({ "pool_id": pool_id, "action": "storage.unmount" })
             )
         );
         assert_eq!(
@@ -3728,7 +3762,7 @@ mod storage_rpc_tests {
             operation_digest(
                 OperationKind::FilesystemCheck,
                 pool_id,
-                &json!({ "pool_id": pool_id, "action": "storage.filesystem.check" })
+                &serde_json::json!({ "pool_id": pool_id, "action": "storage.filesystem.check" })
             )
         );
         assert_eq!(
@@ -3736,7 +3770,7 @@ mod storage_rpc_tests {
             operation_digest(
                 OperationKind::StoragePoolDelete,
                 pool_id,
-                &json!({ "pool_id": pool_id, "action": "storage.pool.delete" })
+                &serde_json::json!({ "pool_id": pool_id, "action": "storage.pool.delete" })
             )
         );
 
@@ -3750,7 +3784,7 @@ mod storage_rpc_tests {
             operation_digest(
                 OperationKind::StoragePoolDestroy,
                 pool_id,
-                &json!({
+                &serde_json::json!({
                     "pool_id": pool_id,
                     "name": "media",
                     "action": "storage.pool.destroy"
@@ -3767,7 +3801,7 @@ mod storage_rpc_tests {
             operation_digest(
                 OperationKind::DiskWipe,
                 stable_id,
-                &json!({ "stable_id": stable_id, "level": "full-zero" })
+                &serde_json::json!({ "stable_id": stable_id, "level": "full-zero" })
             )
         );
         // 两种拼写是不同的授权（原样进入摘要），Helper 用收到的原文重算。

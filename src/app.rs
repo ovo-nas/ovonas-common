@@ -721,4 +721,24 @@ volumes:
             app_update_digest("app", Some("1"), Some("repo"), Some("abc"), "sha")
         );
     }
+
+    #[test]
+    fn uninstall_digest_binds_app_and_project() {
+        let base = app_uninstall_digest("app", "ovonas-app-123");
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, app_uninstall_digest("app2", "ovonas-app-123"));
+        assert_ne!(base, app_uninstall_digest("app", "ovonas-app-456"));
+        assert_eq!(
+            base,
+            operation_digest(
+                OperationKind::AppUninstall,
+                "app:app",
+                &json!({
+                    "action": "uninstall",
+                    "app_id": "app",
+                    "project": "ovonas-app-123",
+                }),
+            )
+        );
+    }
 }
