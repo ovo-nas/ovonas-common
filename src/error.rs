@@ -86,6 +86,12 @@ pub mod codes {
     pub const RUNTIME_UNSUPPORTED: &str = "runtime.install_unsupported";
     /// 当前版本尚未启用应用部署（Compose 执行器待补）。
     pub const APP_INSTALL_UNSUPPORTED: &str = "app.install_unsupported";
+    /// Compose 文件不在应用商店安全子集内。
+    pub const APP_COMPOSE_REJECTED: &str = "app.compose_rejected";
+    /// 应用已经安装。
+    pub const APP_ALREADY_INSTALLED: &str = "app.already_installed";
+    /// 应用尚未安装。
+    pub const APP_NOT_INSTALLED: &str = "app.not_installed";
     /// 未检测到 Podman 可执行文件。
     pub const RUNTIME_NOT_INSTALLED: &str = "runtime.not_installed";
     /// Podman 命令失败或用户态环境不可用。

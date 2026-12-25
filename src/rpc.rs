@@ -202,6 +202,10 @@ pub enum RpcRequest {
     RuntimeImagePull(RuntimeImagePullParams),
     RuntimeComposeList(RuntimeComposeListParams),
     RuntimeComposeAction(RuntimeComposeActionParams),
+    /// 应用商店安装/更新/卸载（固定项目名 + 安全子集 Compose）。
+    AppInstall(AppDeployParams),
+    AppUpdate(AppDeployParams),
+    AppUninstall(AppUninstallParams),
     RuntimeNetworkList(RuntimeNetworkListParams),
     RuntimeNetworkAction(RuntimeNetworkActionParams),
     RuntimePreferencesGet(RuntimePreferencesGetParams),
@@ -280,6 +284,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "runtime_image_pull",
     "runtime_compose_list",
     "runtime_compose_action",
+    "app_install",
+    "app_update",
+    "app_uninstall",
     "runtime_network_list",
     "runtime_network_action",
     "runtime_preferences_get",
@@ -346,6 +353,8 @@ impl RpcRequest {
             Self::RuntimeContainerCreate(params) => Some(params.ticket.clone()),
             Self::RuntimeImagePull(params) => Some(params.ticket.clone()),
             Self::RuntimeComposeAction(params) => Some(params.ticket.clone()),
+            Self::AppInstall(params) | Self::AppUpdate(params) => Some(params.ticket.clone()),
+            Self::AppUninstall(params) => Some(params.ticket.clone()),
             Self::RuntimeNetworkAction(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetMirrors(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetProxy(params) => Some(params.ticket.clone()),
@@ -395,6 +404,9 @@ impl RpcRequest {
             Self::RuntimeImagePull(_) => "runtime_image_pull",
             Self::RuntimeComposeList(_) => "runtime_compose_list",
             Self::RuntimeComposeAction(_) => "runtime_compose_action",
+            Self::AppInstall(_) => "app_install",
+            Self::AppUpdate(_) => "app_update",
+            Self::AppUninstall(_) => "app_uninstall",
             Self::RuntimeNetworkList(_) => "runtime_network_list",
             Self::RuntimeNetworkAction(_) => "runtime_network_action",
             Self::RuntimePreferencesGet(_) => "runtime_preferences_get",
@@ -560,6 +572,7 @@ pub enum RpcResult {
     RuntimeImagePulled(ImagePullOutcome),
     RuntimeComposeProjects(ComposeProjectList),
     RuntimeComposeAction(ComposeOutcome),
+    AppLifecycle(AppLifecycleOutcome),
     RuntimeNetworks(RuntimeNetworkList),
     RuntimeNetworkAction(NetworkOutcome),
     RuntimePreferences(RuntimePreferences),
@@ -1199,6 +1212,64 @@ pub struct RuntimeComposeActionParams {
 pub struct ComposeOutcome {
     pub project: String,
     pub action: ComposeAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// 商店应用部署动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppAction {
+    Install,
+    Update,
+    Uninstall,
+}
+
+impl AppAction {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Update => "update",
+            Self::Uninstall => "uninstall",
+        }
+    }
+}
+
+/// 应用安装/更新载荷（Compose 内容由 Core 读取 catalog 并提供，摘要绑定其 SHA-256）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppDeployParams {
+    pub user_id: i64,
+    pub app_id: String,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    pub compose: String,
+    pub compose_sha256: String,
+    pub ticket: TicketUse,
+}
+
+/// 应用卸载载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppUninstallParams {
+    pub user_id: i64,
+    pub app_id: String,
+    pub project: String,
+    pub ticket: TicketUse,
+}
+
+/// 应用生命周期执行结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppLifecycleOutcome {
+    pub app_id: String,
+    pub project: String,
+    pub action: AppAction,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
 }
@@ -3275,7 +3346,7 @@ mod p1_tests {
                 request.body.method()
             );
         }
-        assert_eq!(KNOWN_METHODS.len(), 71);
+        assert_eq!(KNOWN_METHODS.len(), 74);
     }
 
     #[test]
