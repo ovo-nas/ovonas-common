@@ -2230,6 +2230,9 @@ pub struct FileIdentity {
     /// 仅用于审计，不参与权限判断，也不进入操作摘要。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// 用户稳定 UUID：Helper 自动把该用户的所有文件操作限制在 `<pool>/<uuid>/...`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_uuid: Option<String>,
 }
 
 /// 目录条目。`kind` 固定为 `file` / `directory` / `symlink` / `other`。
