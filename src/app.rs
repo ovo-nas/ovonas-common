@@ -169,6 +169,8 @@ pub fn validate_compose_subset(compose: &str) -> Result<(), Problem> {
     }
     let root: serde_yaml::Value = serde_yaml::from_str(compose)
         .map_err(|error| rejected(format!("Compose 不是合法 YAML：{error}")))?;
+    // YAML 双引号转义（如 "\u0024{HOME}"）可让原文扫描漏掉 `$`；解析后统一拒绝任何 `$`。
+    check_no_interpolation(&root)?;
     let root_map = root
         .as_mapping()
         .ok_or_else(|| rejected("Compose 顶层必须是映射"))?;
@@ -192,6 +194,33 @@ pub fn validate_compose_subset(compose: &str) -> Result<(), Problem> {
         parse_named_volumes(root_map.get(serde_yaml::Value::String("volumes".to_owned())))?;
     let services = services.ok_or_else(|| rejected("Compose 缺少 services"))?;
     validate_services(services, &declared_volumes)
+}
+
+fn check_no_interpolation(value: &serde_yaml::Value) -> Result<(), Problem> {
+    match value {
+        serde_yaml::Value::String(text) => {
+            if text.contains('$') {
+                return Err(rejected(
+                    "Compose 标量不允许包含 $（包括 YAML 转义后的变量占位/插值）",
+                ));
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Mapping(map) => {
+            for (key, item) in map {
+                check_no_interpolation(key)?;
+                check_no_interpolation(item)?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                check_no_interpolation(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn has_variable_placeholder(compose: &str) -> bool {
@@ -282,12 +311,10 @@ fn validate_services(
                     has_image = true;
                 }
                 "container_name" => {
-                    let name = value
-                        .as_str()
-                        .ok_or_else(|| rejected("container_name 必须是字符串"))?;
-                    if !valid_service_name(name) || name.len() > 64 {
-                        return Err(rejected("container_name 不合法"));
-                    }
+                    // 避免跨应用/手工容器抢占同一用户命名空间里的全局容器名。
+                    return Err(rejected(
+                        "不允许指定 container_name（由 Compose 项目自动命名）",
+                    ));
                 }
                 "restart" => validate_restart(value)?,
                 "command" | "entrypoint" => validate_command(value)?,
@@ -533,6 +560,14 @@ fn validate_service_volumes(
     Ok(())
 }
 
+fn reserved_label(key: &str) -> bool {
+    key.starts_with("ovonas.")
+        || key.starts_with("io.podman.")
+        || key.starts_with("com.docker.compose.")
+        || key.starts_with("io.containers.")
+        || key.starts_with("com.redhat.")
+}
+
 fn validate_labels(value: &serde_yaml::Value) -> Result<(), Problem> {
     match value {
         serde_yaml::Value::Mapping(map) => {
@@ -543,8 +578,8 @@ fn validate_labels(value: &serde_yaml::Value) -> Result<(), Problem> {
                 let key = key
                     .as_str()
                     .ok_or_else(|| rejected("labels 键必须是字符串"))?;
-                if key.starts_with("ovonas.") {
-                    return Err(rejected("labels 不允许使用 ovonas.* 保留前缀"));
+                if reserved_label(key) {
+                    return Err(rejected("labels 不允许使用运行时/ovoNAS 保留前缀"));
                 }
                 if !matches!(
                     item,
@@ -566,8 +601,8 @@ fn validate_labels(value: &serde_yaml::Value) -> Result<(), Problem> {
                     .as_str()
                     .ok_or_else(|| rejected("labels 列表项必须是 KEY=VALUE 字符串"))?;
                 let key = text.split_once('=').map_or(text, |(key, _)| key);
-                if key.starts_with("ovonas.") {
-                    return Err(rejected("labels 不允许使用 ovonas.* 保留前缀"));
+                if reserved_label(key) {
+                    return Err(rejected("labels 不允许使用运行时/ovoNAS 保留前缀"));
                 }
             }
             Ok(())
@@ -655,6 +690,9 @@ volumes:
             "services:\n  a:\n    image: nginx\n    volumes: [\"/etc:/host:ro\"]\n",
             "services:\n  a:\n    image: nginx\n    ports: [\"80:80\"]\n",
             "services:\n  a:\n    image: nginx:${TAG}\n",
+            "services:\n  a:\n    image: nginx\n    environment:\n      K: \"\\u0024{HOME}\"\n",
+            "services:\n  a:\n    image: nginx\n    command: [\"sh\", \"-c\", \"echo \\x24HOME\"]\n",
+            "services:\n  a:\n    image: nginx\n    container_name: web\n",
             "services:\n  a:\n    image: nginx\n    labels: {\"ovonas.autostart\": \"true\"}\n",
             "services:\n  a:\n    image: nginx\n    unknown_field: x\n",
             "not_services: {}\n",
