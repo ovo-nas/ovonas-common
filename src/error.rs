@@ -69,6 +69,11 @@ pub mod codes {
     // 设置（P1）
     pub const SETTINGS_UNSUPPORTED_KEY: &str = "settings.unsupported_key";
 
+    // ---- 网络配置（commit-confirm）----
+    pub const NETWORK_PENDING: &str = "network.pending_change";
+    pub const NETWORK_CHANGE_NOT_FOUND: &str = "network.change_not_found";
+    pub const NETWORK_COMMAND_FAILED: &str = "network.command_failed";
+
     // ---- P3 文件（ADR-0003 / ADR-0011）----
     /// 路径越界、包含 `..`、绝对路径或非法组件。
     pub const FILE_PATH_INVALID: &str = "file.path_invalid";

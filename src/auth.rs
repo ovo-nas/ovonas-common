@@ -62,6 +62,8 @@ pub enum Permission {
     ConfigView,
     /// 编辑原始配置。
     ConfigEdit,
+    /// 修改宿主机网络配置（地址/网关/DNS/性能模式，二次认证 + commit-confirm）。
+    NetworkManage,
     /// 查看审计日志。
     AuditView,
     /// 浏览 / 下载自己可访问的文件。
@@ -120,7 +122,7 @@ pub fn allows(role: Role, permission: Permission) -> Scope {
         },
 
         // ADR-0005：Operator 只能**查看**原始配置，编辑仅限 Administrator。
-        P::ConfigEdit => match role {
+        P::ConfigEdit | P::NetworkManage => match role {
             R::Administrator => Allow,
             R::Operator | R::User | R::ReadOnly => Deny,
         },

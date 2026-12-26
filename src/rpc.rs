@@ -165,6 +165,11 @@ pub enum RpcRequest {
     ConsumeTicket(ConsumeTicketParams),
     GetSystemMetrics(GetSystemMetricsParams),
     GetNetworkInfo(GetNetworkInfoParams),
+    /// 网络配置（commit-confirm）：写入 systemd-networkd/resolved/性能配置，
+    /// 120 秒内未确认自动回滚。
+    NetworkConfigure(NetworkConfigureParams),
+    NetworkConfirm(NetworkConfirmParams),
+    NetworkRollback(NetworkRollbackParams),
     GetServiceStatus(GetServiceStatusParams),
     CheckDependencies(CheckDependenciesParams),
     // ---- 用户映射（Helper 持有，文件 RPC 以它为准）----
@@ -258,6 +263,9 @@ pub const KNOWN_METHODS: &[&str] = &[
     "consume_ticket",
     "get_system_metrics",
     "get_network_info",
+    "network_configure",
+    "network_confirm",
+    "network_rollback",
     "get_service_status",
     "check_dependencies",
     "identity_put",
@@ -355,6 +363,7 @@ impl RpcRequest {
             Self::RuntimeComposeAction(params) => Some(params.ticket.clone()),
             Self::AppInstall(params) | Self::AppUpdate(params) => Some(params.ticket.clone()),
             Self::AppUninstall(params) => Some(params.ticket.clone()),
+            Self::NetworkConfigure(params) => Some(params.ticket.clone()),
             Self::RuntimeNetworkAction(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetMirrors(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetProxy(params) => Some(params.ticket.clone()),
@@ -378,6 +387,9 @@ impl RpcRequest {
             Self::ConsumeTicket(_) => "consume_ticket",
             Self::GetSystemMetrics(_) => "get_system_metrics",
             Self::GetNetworkInfo(_) => "get_network_info",
+            Self::NetworkConfigure(_) => "network_configure",
+            Self::NetworkConfirm(_) => "network_confirm",
+            Self::NetworkRollback(_) => "network_rollback",
             Self::GetServiceStatus(_) => "get_service_status",
             Self::CheckDependencies(_) => "check_dependencies",
             Self::IdentityPut(_) => "identity_put",
@@ -549,7 +561,10 @@ pub enum RpcResult {
     Reauth(TicketGrant),
     TicketAccepted(TicketAccepted),
     SystemMetrics(SystemMetrics),
-    NetworkInfo(NetworkInfo),
+    NetworkInfo(Box<NetworkInfo>),
+    NetworkConfigured(NetworkConfigureResult),
+    NetworkConfirmed(NetworkConfirmResult),
+    NetworkRolledBack(NetworkRollbackResult),
     ServiceStatus(ServiceStatusList),
     Dependencies(DependencyReport),
     Identity(IdentityOperationResult),
@@ -782,9 +797,128 @@ pub struct NetworkInterface {
     pub up: bool,
     pub loopback: bool,
     pub addresses: Vec<InterfaceAddress>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_mbps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplex: Option<String>,
+    #[serde(default)]
+    pub oper_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub carrier: Option<bool>,
 }
 
-/// 网络配置快照。只读；P1 不做任何修改（§21.4）。
+/// 一条默认网关/多网关路由。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkGateway {
+    pub interface: String,
+    /// `ipv4` / `ipv6`。
+    pub family: String,
+    pub gateway: String,
+    pub metric: u32,
+}
+
+/// 单个接口的持久化网络配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkInterfaceConfig {
+    pub name: String,
+    pub mtu: u32,
+    /// `dhcp` / `static` / `disabled`。
+    pub ipv4_mode: String,
+    /// 静态 IPv4 CIDR（如 `192.168.1.10/24`）；DHCP/禁用时为空。
+    #[serde(default)]
+    pub ipv4_addresses: Vec<String>,
+    /// `dhcp` / `static` / `disabled`；`dhcp` 表示 SLAAC + DHCPv6 自动获取。
+    pub ipv6_mode: String,
+    /// 静态 IPv6 CIDR；自动/禁用时为空。
+    #[serde(default)]
+    pub ipv6_addresses: Vec<String>,
+}
+
+impl Default for NetworkInterfaceConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            mtu: 1500,
+            ipv4_mode: "dhcp".to_owned(),
+            ipv4_addresses: Vec::new(),
+            ipv6_mode: "dhcp".to_owned(),
+            ipv6_addresses: Vec::new(),
+        }
+    }
+}
+
+/// DNS 配置。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkDnsConfig {
+    /// `auto`（使用 DHCP/RA 下发的 DNS）/ `manual`（使用下方 servers）。
+    pub mode: String,
+    #[serde(default)]
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub search_domains: Vec<String>,
+    /// `none` / `dot`（systemd-resolved DNS-over-TLS）/ `doh`（Core 本地 DoH 代理）。
+    pub encryption: String,
+    /// DoT 的 TLS SNI 主机名（可选）。
+    #[serde(default)]
+    pub tls_hostname: String,
+    /// DoH 提供方：`cloudflare` / `google` / `quad9`（encryption=doh 时使用）。
+    #[serde(default)]
+    pub doh_provider: String,
+}
+
+impl Default for NetworkDnsConfig {
+    fn default() -> Self {
+        Self {
+            mode: "auto".to_owned(),
+            servers: Vec::new(),
+            search_domains: Vec::new(),
+            encryption: "none".to_owned(),
+            tls_hostname: String::new(),
+            doh_provider: String::new(),
+        }
+    }
+}
+
+/// 可持久化的网络配置（由 Helper 写入 `/etc/ovonas/network.json` 并生成系统配置）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfig {
+    #[serde(default)]
+    pub interfaces: Vec<NetworkInterfaceConfig>,
+    #[serde(default)]
+    pub gateways: Vec<NetworkGateway>,
+    #[serde(default)]
+    pub dns: NetworkDnsConfig,
+    #[serde(default = "default_performance_mode")]
+    pub performance_mode: String,
+}
+
+fn default_performance_mode() -> String {
+    "balanced".to_owned()
+}
+
+impl Default for NetworkConfig {
+    fn default() -> Self {
+        Self {
+            interfaces: Vec::new(),
+            gateways: Vec::new(),
+            dns: NetworkDnsConfig::default(),
+            performance_mode: default_performance_mode(),
+        }
+    }
+}
+
+/// 待确认的网络变更（commit-confirm）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkPendingChange {
+    pub change_id: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub config: NetworkConfig,
+}
+
+/// 网络配置快照。只读；配置写入走 commit-confirm（见 [`NetworkConfigureParams`]）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkInfo {
     pub hostname: String,
@@ -795,6 +929,60 @@ pub struct NetworkInfo {
     pub gateway_interface: Option<String>,
     pub dns_servers: Vec<String>,
     pub search_domains: Vec<String>,
+    #[serde(default)]
+    pub gateways: Vec<NetworkGateway>,
+    #[serde(default)]
+    pub dns_over_tls: bool,
+    #[serde(default)]
+    pub dns_encryption: String,
+    #[serde(default = "default_performance_mode")]
+    pub performance_mode: String,
+    #[serde(default)]
+    pub config: NetworkConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_change: Option<NetworkPendingChange>,
+}
+
+/// `network_configure` 参数：完整配置 + `network.manage` 一次性票据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfigureParams {
+    pub config: NetworkConfig,
+    pub ticket: TicketUse,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfigureResult {
+    pub change_id: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub config: NetworkConfig,
+    /// 被修改/重建配置的接口名。
+    #[serde(default)]
+    pub changed_interfaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfirmParams {
+    pub change_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkConfirmResult {
+    pub change_id: String,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRollbackParams {
+    #[serde(default)]
+    pub change_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkRollbackResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    pub rolled_back: bool,
 }
 
 /// `get_service_status` 参数。
@@ -1513,14 +1701,9 @@ pub struct ContainerList {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SmbShareSpec {
     pub name: String,
-    /// 宿主机绝对路径（池挂载点 + 相对路径）。
+    /// 宿主机绝对路径（存储池挂载点；按 Linux 文件权限隔离用户）。
     pub path: String,
     pub read_only: bool,
-    pub guest_ok: bool,
-    #[serde(default)]
-    pub allowed_uids: Vec<u32>,
-    #[serde(default)]
-    pub allowed_gids: Vec<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
@@ -2839,7 +3022,16 @@ pub fn compose_action_digest(action: ComposeAction, project: &str) -> String {
     )
 }
 
+/// 网络系统配置票据的规范目标。
+pub const NETWORK_CONFIG_TARGET: &str = "system-network";
+
+/// 网络配置票据摘要：绑定完整配置对象，防止授权 A 执行 B。
 #[must_use]
+pub fn network_config_digest(config: &NetworkConfig) -> String {
+    let plan = serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
+    operation_digest(OperationKind::NetworkManage, NETWORK_CONFIG_TARGET, &plan)
+}
+
 pub fn network_action_digest(action: NetworkAction, name: &str) -> String {
     operation_digest(
         OperationKind::NetworkManage,
@@ -3238,11 +3430,27 @@ mod p1_tests {
                     prefix_len: 24,
                     family: "ipv4".to_owned(),
                 }],
+                mtu: Some(1500),
+                speed_mbps: Some(1000),
+                duplex: Some("full".to_owned()),
+                oper_state: "up".to_owned(),
+                carrier: Some(true),
             }],
             default_gateway: Some("192.168.1.1".to_owned()),
             gateway_interface: Some("eth0".to_owned()),
             dns_servers: vec!["1.1.1.1".to_owned()],
             search_domains: vec!["lan".to_owned()],
+            gateways: vec![NetworkGateway {
+                interface: "eth0".to_owned(),
+                family: "ipv4".to_owned(),
+                gateway: "192.168.1.1".to_owned(),
+                metric: 100,
+            }],
+            dns_over_tls: false,
+            dns_encryption: "none".to_owned(),
+            performance_mode: "balanced".to_owned(),
+            config: NetworkConfig::default(),
+            pending_change: None,
         };
 
         let request = Request::new(RpcRequest::GetNetworkInfo(GetNetworkInfoParams {}));
@@ -3250,12 +3458,12 @@ mod p1_tests {
             Request::decode(&serde_json::to_vec(&request).expect("serialize")).expect("decode");
         assert_eq!(decoded.body.method(), "get_network_info");
 
-        let response = Response::ok(request.id(), RpcResult::NetworkInfo(info.clone()));
+        let response = Response::ok(request.id(), RpcResult::NetworkInfo(Box::new(info.clone())));
         let round_trip: Response =
             serde_json::from_slice(&serde_json::to_vec(&response).expect("serialize"))
                 .expect("decode");
         match round_trip.result {
-            RpcResult::NetworkInfo(value) => assert_eq!(value, info),
+            RpcResult::NetworkInfo(value) => assert_eq!(*value, info),
             other => panic!("期望 NetworkInfo，实际 {other:?}"),
         }
     }
@@ -3358,7 +3566,7 @@ mod p1_tests {
         ] {
             assert!(KNOWN_METHODS.contains(&method), "缺少白名单方法 {method}");
         }
-        assert_eq!(KNOWN_METHODS.len(), 74);
+        assert_eq!(KNOWN_METHODS.len(), 77);
     }
 
     #[test]
