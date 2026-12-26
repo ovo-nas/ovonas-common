@@ -190,9 +190,8 @@ pub enum RpcRequest {
     LinuxUserNextIds(LinuxUserNextIdsParams),
     /// 校验首次安装令牌（root 0600 的 /var/lib/ovonas/setup-token）。
     SetupTokenVerify(SetupTokenVerifyParams),
-    // ---- 共享：SMB/NFS 配置应用（WebDAV/FTP 在 Core 内运行）----
+    // ---- 共享：SMB 配置应用（WebDAV/FTP 在 Core 内运行）----
     SmbApply(SmbApplyParams),
-    NfsApply(NfsApplyParams),
     SmbSetPassword(SmbSetPasswordParams),
     /// 设置写回：Helper 以 root 校验白名单并原子写入 `config.toml`。
     ConfigPatch(ConfigPatchParams),
@@ -279,7 +278,6 @@ pub const KNOWN_METHODS: &[&str] = &[
     "linux_user_next_ids",
     "setup_token_verify",
     "smb_apply",
-    "nfs_apply",
     "smb_set_password",
     "config_patch",
     "get_runtime_status",
@@ -403,7 +401,6 @@ impl RpcRequest {
             Self::LinuxUserNextIds(_) => "linux_user_next_ids",
             Self::SetupTokenVerify(_) => "setup_token_verify",
             Self::SmbApply(_) => "smb_apply",
-            Self::NfsApply(_) => "nfs_apply",
             Self::SmbSetPassword(_) => "smb_set_password",
             Self::ConfigPatch(_) => "config_patch",
             Self::GetRuntimeStatus(_) => "get_runtime_status",
@@ -574,7 +571,6 @@ pub enum RpcResult {
     LinuxUserIds(LinuxUserIdsResult),
     SetupToken(SetupTokenResult),
     Smb(SmbApplyResult),
-    Nfs(NfsApplyResult),
     SmbPassword(SmbPasswordResult),
     Config(Box<ConfigPatchResult>),
     RuntimeStatus(RuntimeStatus),
@@ -1724,31 +1720,6 @@ pub struct SmbApplyResult {
     pub message: Option<String>,
 }
 
-/// NFS 导出片段。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NfsExportSpec {
-    pub name: String,
-    pub path: String,
-    pub read_only: bool,
-    /// 客户端列表，例如 `*`、`192.168.1.0/24` 或 `10.0.0.0/8 192.168.1.5`。
-    pub clients: String,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NfsApplyParams {
-    pub enabled: bool,
-    #[serde(default)]
-    pub exports: Vec<NfsExportSpec>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NfsApplyResult {
-    pub config_path: String,
-    pub reloaded: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub message: Option<String>,
-}
-
 /// 设置 SMB 密码（`smbpasswd -a -s <host_user>`；密码只用于 stdin，不落日志）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SmbSetPasswordParams {
@@ -1791,7 +1762,7 @@ pub enum IdentityOperationResult {
 pub enum DependencyClass {
     /// 缺少会禁用核心功能（例如 ext4 文件系统创建）。
     Required,
-    /// 缺少只禁用对应模块（SMB / NFS / SMART / 容器）。
+    /// 缺少只禁用对应模块（SMB / SMART / 容器）。
     Optional,
     /// 建议安装，缺失时给出提示。
     Recommended,
@@ -3566,7 +3537,7 @@ mod p1_tests {
         ] {
             assert!(KNOWN_METHODS.contains(&method), "缺少白名单方法 {method}");
         }
-        assert_eq!(KNOWN_METHODS.len(), 77);
+        assert_eq!(KNOWN_METHODS.len(), 76);
     }
 
     #[test]

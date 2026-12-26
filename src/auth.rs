@@ -54,7 +54,7 @@ pub enum Permission {
     StorageDestructive,
     /// 挂载 / 卸载 / Btrfs device add-remove。
     MountControl,
-    /// 共享服务配置（SMB / NFS / WebDAV）。
+    /// 共享服务配置（SMB / WebDAV / FTP）。
     ShareConfig,
     /// 应用安装 / 更新 / 卸载。
     AppManage,
