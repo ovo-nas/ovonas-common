@@ -153,7 +153,9 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 校验 Compose 是否属于商店安全子集；失败时返回 `app.compose_rejected`。
+/// 校验单份 Compose 是否属于安全子集；商店与用户自建 Compose 共用此实现。
+///
+/// 失败时返回 `app.compose_rejected`。
 pub fn validate_compose_subset(compose: &str) -> Result<(), Problem> {
     if compose.trim().is_empty() {
         return Err(rejected("Compose 内容不能为空"));
@@ -170,6 +172,8 @@ pub fn validate_compose_subset(compose: &str) -> Result<(), Problem> {
     let root: serde_yaml::Value = serde_yaml::from_str(compose)
         .map_err(|error| rejected(format!("Compose 不是合法 YAML：{error}")))?;
     // YAML 双引号转义（如 "\u0024{HOME}"）可让原文扫描漏掉 `$`；解析后统一拒绝任何 `$`。
+    // 同时拒绝任意 YAML Tagged 值，避免 `!tag "\u0024{HOME}"` 或 `!reset` 之类的标签
+    // 让访问器解包后绕过安全子集检查。
     check_no_interpolation(&root)?;
     let root_map = root
         .as_mapping()
@@ -219,6 +223,9 @@ fn check_no_interpolation(value: &serde_yaml::Value) -> Result<(), Problem> {
             }
             Ok(())
         }
+        serde_yaml::Value::Tagged(_) => Err(rejected(
+            "Compose 不允许 YAML Tagged 值（禁止用标签绕过变量/字段检查）",
+        )),
         _ => Ok(()),
     }
 }
@@ -696,6 +703,35 @@ volumes:
             "services:\n  a:\n    image: nginx\n    labels: {\"ovonas.autostart\": \"true\"}\n",
             "services:\n  a:\n    image: nginx\n    unknown_field: x\n",
             "not_services: {}\n",
+        ] {
+            assert!(validate_compose_subset(bad).is_err(), "应拒绝：{bad}");
+        }
+    }
+
+    #[test]
+    fn dangerous_compose_variants_are_rejected() {
+        for bad in [
+            "services:\n  a:\n    image: nginx\n    privileged: true\n",
+            "services:\n  a:\n    image: nginx\n    network_mode: host\n",
+            "services:\n  a:\n    image: nginx\n    pid: host\n",
+            "services:\n  a:\n    image: nginx\n    ipc: host\n",
+            "services:\n  a:\n    image: nginx\n    cap_add: [SYS_ADMIN]\n",
+            "services:\n  a:\n    image: nginx\n    devices: [\"/dev/sda:/dev/sda\"]\n",
+            "services:\n  a:\n    image: nginx\n    security_opt: [\"seccomp:unconfined\"]\n",
+            "services:\n  a:\n    image: nginx\n    build: .\n",
+            "services:\n  a:\n    image: nginx\n    env_file: .env\n",
+            "services:\n  a:\n    image: nginx\n    user: root\n",
+            "services:\n  a:\n    image: nginx\n    user: \"0:0\"\n",
+            "services:\n  a:\n    image: nginx\n    volumes: [\"/etc:/host:ro\"]\n",
+            "services:\n  a:\n    image: nginx\n    volumes: [\"/home:/host:ro\"]\n",
+            "services:\n  a:\n    image: nginx\n    volumes: [\"/mnt:/host:ro\"]\n",
+            "services:\n  a:\n    image: nginx\n    volumes: [\"/var/lib/ovonas-runtime:/host:ro\"]\n",
+            "services:\n  a:\n    image: nginx\n    volumes: [\"/var/run/docker.sock:/var/run/docker.sock\"]\n",
+            "services:\n  a:\n    image: nginx\n    volumes: [\"./data:/data\"]\n",
+            "services:\n  a:\n    image: nginx:${TAG}\n",
+            "services:\n  a:\n    image: nginx\n    environment:\n      K: \"\\u0024{HOME}\"\n",
+            "services:\n  a:\n    image: !custom \"nginx:\\u0024{HOME}\"\n",
+            "services:\n  a:\n    image: nginx\n    environment:\n      K: !env \"\\u0024{HOME}\"\n",
         ] {
             assert!(validate_compose_subset(bad).is_err(), "应拒绝：{bad}");
         }

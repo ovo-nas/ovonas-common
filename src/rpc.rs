@@ -3180,12 +3180,39 @@ pub fn image_pull_digest(image: &str) -> String {
     )
 }
 
+/// Compose 操作的规范化计划（Core、Helper 与前端必须一致）。
+///
+/// `up` 会写入/部署 Compose 内容，因此计划必须绑定 Compose 原文的 SHA-256；
+/// 其它动作只操作已有项目，绑定动作与项目名即可。`compose_sha256` 为空字符串
+/// 表示沿用已有 compose.yaml（不提交新内容）。
 #[must_use]
-pub fn compose_action_digest(action: ComposeAction, project: &str) -> String {
+pub fn compose_action_plan(
+    action: ComposeAction,
+    project: &str,
+    compose_sha256: Option<&str>,
+) -> serde_json::Value {
+    match action {
+        ComposeAction::Up => serde_json::json!({
+            "action": action.as_str(),
+            "project": project,
+            "compose_sha256": compose_sha256.unwrap_or(""),
+        }),
+        _ => serde_json::json!({ "action": action.as_str(), "project": project }),
+    }
+}
+
+/// Compose 操作票据摘要：`up` 绑定 Compose 内容 SHA-256，其它动作绑定动作+项目。
+#[must_use]
+pub fn compose_action_digest(
+    action: ComposeAction,
+    project: &str,
+    compose: Option<&str>,
+) -> String {
+    let compose_sha256 = compose.map(crate::app::sha256_hex);
     operation_digest(
         OperationKind::ComposeManage,
         project,
-        &serde_json::json!({ "action": action.as_str(), "project": project }),
+        &compose_action_plan(action, project, compose_sha256.as_deref()),
     )
 }
 
@@ -4518,6 +4545,126 @@ mod storage_rpc_tests {
         assert_ne!(
             storage_wipe_digest(stable_id, "full-zero"),
             storage_wipe_digest(stable_id, "full_zero")
+        );
+    }
+}
+
+#[cfg(test)]
+mod compose_digest_tests {
+    use super::*;
+
+    #[test]
+    fn up_digest_binds_compose_content() {
+        let safe = "services:\n  web:\n    image: nginx:1.27\n";
+        let other = "services:\n  web:\n    image: nginx:1.28\n";
+        let base = compose_action_digest(ComposeAction::Up, "demo", Some(safe));
+        assert_eq!(base.len(), 64);
+        // 与 web/src/lib/digest.ts（sha256Hex + composeActionPlan + operationDigest）
+        // 对同一输入的独立计算结果一致，保证前端/ Core/Helper 三端摘要不漂移。
+        assert_eq!(
+            base,
+            "f6f0324ecc65e2346d703d6be8570af162797edb3121c00fa3430ffe4cca59e7"
+        );
+        assert_ne!(
+            base,
+            compose_action_digest(ComposeAction::Up, "demo", Some(other))
+        );
+        assert_ne!(base, compose_action_digest(ComposeAction::Up, "demo", None));
+        assert_ne!(
+            base,
+            compose_action_digest(ComposeAction::Up, "other", Some(safe))
+        );
+        assert_eq!(
+            base,
+            operation_digest(
+                OperationKind::ComposeManage,
+                "demo",
+                &serde_json::json!({
+                    "action": "up",
+                    "project": "demo",
+                    "compose_sha256": crate::app::sha256_hex(safe),
+                }),
+            )
+        );
+        assert_eq!(
+            compose_action_digest(ComposeAction::Up, "demo", None),
+            "ab70b93a38812be18844eb0ef3eb7fc6b6aa702cb0071dbe48f0ee154fbdb8b0"
+        );
+        assert_eq!(
+            compose_action_digest(ComposeAction::Up, "demo", None),
+            operation_digest(
+                OperationKind::ComposeManage,
+                "demo",
+                &serde_json::json!({
+                    "action": "up",
+                    "project": "demo",
+                    "compose_sha256": "",
+                }),
+            )
+        );
+    }
+
+    #[test]
+    fn non_up_digests_bind_action_and_project() {
+        for action in [
+            ComposeAction::Start,
+            ComposeAction::Stop,
+            ComposeAction::Restart,
+            ComposeAction::Down,
+            ComposeAction::Remove,
+        ] {
+            let base = compose_action_digest(action, "demo", None);
+            if action == ComposeAction::Remove {
+                assert_eq!(
+                    base,
+                    "c4daba1d34614fca9310c8ed7cbc7dc6b09f75f0133b0746c4ce2439029f568a"
+                );
+            }
+            assert_eq!(
+                base,
+                operation_digest(
+                    OperationKind::ComposeManage,
+                    "demo",
+                    &serde_json::json!({ "action": action.as_str(), "project": "demo" }),
+                )
+            );
+            assert_ne!(
+                base,
+                compose_action_digest(ComposeAction::Up, "demo", None),
+                "{action:?} 不能复用 up 的授权"
+            );
+            assert_ne!(
+                base,
+                compose_action_digest(action, "other", None),
+                "{action:?} 必须绑定项目"
+            );
+            for other in [
+                ComposeAction::Start,
+                ComposeAction::Stop,
+                ComposeAction::Restart,
+                ComposeAction::Down,
+                ComposeAction::Remove,
+            ] {
+                if other != action {
+                    assert_ne!(
+                        base,
+                        compose_action_digest(other, "demo", None),
+                        "{action:?} 不能复用 {other:?} 的授权"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compose_action_plan_matches_frontend_shape() {
+        assert_eq!(
+            compose_action_plan(ComposeAction::Up, "demo", Some("abc")),
+            serde_json::json!({"action": "up", "project": "demo", "compose_sha256": "abc"})
+        );
+        assert_eq!(
+            compose_action_plan(ComposeAction::Remove, "demo", Some("abc")),
+            serde_json::json!({"action": "remove", "project": "demo"})
         );
     }
 }
