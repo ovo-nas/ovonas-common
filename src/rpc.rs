@@ -2242,6 +2242,9 @@ pub struct StorageDeviceInfo {
     /// 占用者（挂载点或 DM/MD holders），便于解释"为什么不能用"。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub in_use_by: Option<String>,
+    /// 非文件系统签名（LVM2_member / linux_raid_member / crypto_LUKS / zfs_member 等）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_filesystem_signature: Option<String>,
 }
 
 /// `storage_list_devices` 结果；字段名与 `GET /api/v1/storage/devices` 一致。
@@ -4406,6 +4409,7 @@ mod storage_rpc_tests {
                 mounted: false,
                 filesystem: None,
                 in_use_by: None,
+                non_filesystem_signature: None,
             }],
         };
         let id = RequestId::new();
