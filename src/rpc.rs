@@ -10,6 +10,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::auth::Role;
 use crate::config::Config;
 use crate::error::{Problem, codes};
 use crate::ids::{RequestId, TicketId};
@@ -62,6 +63,22 @@ pub enum OperationKind {
     AuditClear,
     /// 修改审计归档策略或手动触发归档。
     AuditArchive,
+    /// 修改映射用户的宿主 Linux 账号密码（`chpasswd`）。
+    UserSetPassword,
+    /// 修改映射用户的 Samba 密码（`smbpasswd`）。
+    SmbSetPassword,
+    /// 创建/确认 ovoNAS 用户对应的宿主 Linux 账号（`useradd`/`groupadd`）。
+    LinuxUserEnsure,
+    /// 同步修改宿主 Linux 账号的用户名 / UID / GID（`usermod`/`groupmod`）。
+    LinuxUserSync,
+    /// 删除 ovoNAS 用户对应的宿主 Linux 账号（`userdel`/`groupdel`）。
+    LinuxUserDelete,
+    /// 删除 Helper 身份映射。
+    IdentityRemove,
+    /// 应用 Samba 共享配置并重载（重写 include 文件）。
+    SmbApply,
+    /// 以 root 写回宿主 `config.toml`（白名单键）。
+    ConfigPatch,
 }
 
 impl OperationKind {
@@ -104,6 +121,109 @@ impl OperationKind {
             Self::RuntimeSettings => "runtime.settings",
             Self::AuditClear => "audit.clear",
             Self::AuditArchive => "audit.archive",
+            Self::UserSetPassword => "user.set_password",
+            Self::SmbSetPassword => "smb.set_password",
+            Self::LinuxUserEnsure => "linux.user.ensure",
+            Self::LinuxUserSync => "linux.user.sync",
+            Self::LinuxUserDelete => "linux.user.delete",
+            Self::IdentityRemove => "identity.remove",
+            Self::SmbApply => "smb.apply",
+            Self::ConfigPatch => "config.patch",
+        }
+    }
+
+    /// 该操作类型是否允许由给定角色发起二次认证（Helper 与 Core 共用同一张表）。
+    ///
+    /// * 系统级配置 / 用户生命周期 / 存储销毁 / 审计：仅 Administrator；
+    /// * 挂载控制 / 共享配置 / 应用管理：Administrator 或 Operator；
+    /// * 文件与本人容器/镜像操作：所有非只读角色（`ReadOnly` 不能签发变更票据）。
+    #[must_use]
+    pub fn allowed_for_role(self, role: Role) -> bool {
+        use OperationKind as Op;
+        match self {
+            Op::StoragePoolCreate
+            | Op::StoragePoolImport
+            | Op::StoragePoolDelete
+            | Op::StoragePoolDestroy
+            | Op::DiskWipe
+            | Op::StorageDiskPartition
+            | Op::FilesystemCheck
+            | Op::ConfigRestore
+            | Op::UserCreate
+            | Op::UserUpdate
+            | Op::UserDelete
+            | Op::UserSetPassword
+            | Op::SmbSetPassword
+            | Op::LinuxUserEnsure
+            | Op::LinuxUserSync
+            | Op::LinuxUserDelete
+            | Op::IdentityRemove
+            | Op::ConfigPatch
+            | Op::NetworkManage
+            | Op::RuntimeInstall
+            | Op::AuditClear
+            | Op::AuditArchive
+            | Op::GroupCreate
+            | Op::GroupDelete => role == Role::Administrator,
+            Op::Mount
+            | Op::Unmount
+            | Op::BtrfsDeviceAdd
+            | Op::BtrfsDeviceRemove
+            | Op::StoragePoolUnmount
+            | Op::AppInstall
+            | Op::AppUpdate
+            | Op::AppUninstall
+            | Op::SmbApply
+            | Op::RuntimeSettings => matches!(role, Role::Administrator | Role::Operator),
+            Op::FileDelete
+            | Op::FilePurge
+            | Op::ContainerStart
+            | Op::ContainerStop
+            | Op::ContainerRestart
+            | Op::ContainerRemove
+            | Op::ImageRemove
+            | Op::ContainerCreate
+            | Op::ImagePull
+            | Op::ComposeManage => !matches!(role, Role::ReadOnly),
+        }
+    }
+}
+
+/// 票据主体：发起二次认证（或首次安装引导）的 ovoNAS 用户快照。
+///
+/// Helper 在签发时写入并签名；消费时重新对照自己的 identity map 与角色策略，
+/// 防止把 A 用户的票据用于 B 用户，或普通用户票据用于系统级操作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketSubject {
+    pub user_id: i64,
+    pub username: String,
+    pub uid: u32,
+    pub role: Role,
+    /// 首次安装引导主体（setup token 签发），不在 identity map 中。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bootstrap: bool,
+}
+
+impl TicketSubject {
+    #[must_use]
+    pub fn user(user_id: i64, username: impl Into<String>, uid: u32, role: Role) -> Self {
+        Self {
+            user_id,
+            username: username.into(),
+            uid,
+            role,
+            bootstrap: false,
+        }
+    }
+
+    #[must_use]
+    pub fn bootstrap() -> Self {
+        Self {
+            user_id: 0,
+            username: "setup".to_owned(),
+            uid: 0,
+            role: Role::Administrator,
+            bootstrap: true,
         }
     }
 }
@@ -119,6 +239,9 @@ pub struct Ticket {
     pub nonce: TicketId,
     pub issued_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
+    /// 发票据时的主体快照（旧票据/向后兼容场景可为空，但消费方必须拒绝空主体）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<TicketSubject>,
 }
 
 impl Ticket {
@@ -163,6 +286,8 @@ pub enum RpcRequest {
     GetSystemInfo(GetSystemInfoParams),
     VerifyPassword(VerifyPasswordParams),
     ConsumeTicket(ConsumeTicketParams),
+    /// 把经过 PAM 校验的一次性主票据换成若干张短时子票据（仅限同一用户/同一备案流程）。
+    TicketDelegate(TicketDelegateParams),
     GetSystemMetrics(GetSystemMetricsParams),
     GetNetworkInfo(GetNetworkInfoParams),
     /// 网络配置（commit-confirm）：写入 systemd-networkd/resolved/性能配置，
@@ -260,6 +385,7 @@ pub const KNOWN_METHODS: &[&str] = &[
     "get_system_info",
     "verify_password",
     "consume_ticket",
+    "ticket_delegate",
     "get_system_metrics",
     "get_network_info",
     "network_configure",
@@ -345,6 +471,16 @@ impl RpcRequest {
                 target: params.target.clone(),
                 operation_digest: params.operation_digest.clone(),
             }),
+            Self::TicketDelegate(params) => Some(params.ticket.clone()),
+            Self::IdentityPut(params) => params.ticket.clone(),
+            Self::IdentityRemove(params) => params.ticket.clone(),
+            Self::UserSetPassword(params) => Some(params.ticket.clone()),
+            Self::LinuxUserEnsure(params) => Some(params.ticket.clone()),
+            Self::LinuxUserSync(params) => Some(params.ticket.clone()),
+            Self::LinuxUserDelete(params) => Some(params.ticket.clone()),
+            Self::SmbApply(params) => params.ticket.clone(),
+            Self::SmbSetPassword(params) => Some(params.ticket.clone()),
+            Self::ConfigPatch(params) => Some(params.ticket.clone()),
             Self::StorageCreatePool(params) => Some(params.ticket.clone()),
             Self::StorageImportPool(params) => Some(params.ticket.clone()),
             Self::StorageMount(params) => Some(params.ticket.clone()),
@@ -383,6 +519,7 @@ impl RpcRequest {
             Self::GetSystemInfo(_) => "get_system_info",
             Self::VerifyPassword(_) => "verify_password",
             Self::ConsumeTicket(_) => "consume_ticket",
+            Self::TicketDelegate(_) => "ticket_delegate",
             Self::GetSystemMetrics(_) => "get_system_metrics",
             Self::GetNetworkInfo(_) => "get_network_info",
             Self::NetworkConfigure(_) => "network_configure",
@@ -557,6 +694,7 @@ pub enum RpcResult {
     SystemInfo(SystemInfo),
     Reauth(TicketGrant),
     TicketAccepted(TicketAccepted),
+    TicketDelegated(TicketDelegation),
     SystemMetrics(SystemMetrics),
     NetworkInfo(Box<NetworkInfo>),
     NetworkConfigured(NetworkConfigureResult),
@@ -669,7 +807,7 @@ pub struct VerifyPasswordParams {
 }
 
 /// 授权结果：Core 仅转发不带密码的令牌。
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TicketGrant {
     pub token: TicketToken,
     pub op: OperationKind,
@@ -689,6 +827,30 @@ pub struct ConsumeTicketParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TicketAccepted {
     pub ticket: Ticket,
+}
+
+/// 一次复合操作中需要的子票据声明（op + 目标 + 规范化摘要）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketRequest {
+    pub op: OperationKind,
+    pub target: String,
+    pub operation_digest: String,
+}
+
+/// 把主票据兑换为若干张绑定子操作的短时一次性票据。
+///
+/// 仅限用户生命周期等复合操作使用；Helper 会先用 `verify_and_consume`
+/// 消费主票据并校验主体/角色，再按固定白名单限定可委派的子操作与目标。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketDelegateParams {
+    #[serde(flatten)]
+    pub ticket: TicketUse,
+    pub children: Vec<TicketRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketDelegation {
+    pub tickets: Vec<TicketGrant>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,6 +1193,10 @@ pub struct IdentityEntry {
     pub uid: u32,
     pub gid: u32,
     pub username: String,
+    /// 该用户的角色；由受票据保护的 `identity_put` 同步。
+    /// 旧版本 `identity.map` 没有该字段时保持 `None`（按最低权限处理，可一次性回填）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<Role>,
 }
 
 /// 新增/更新映射。
@@ -1048,12 +1214,18 @@ pub struct IdentityPutParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupTokenVerifyParams {
     pub token: String,
+    /// 首次安装引导时请求的子操作票据（只有令牌有效且身份映射为空时签发）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<TicketRequest>,
 }
 
 /// 首次安装令牌校验结果。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SetupTokenResult {
     pub valid: bool,
+    /// 引导子票据（按 `children` 顺序返回）；普通校验时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tickets: Vec<TicketGrant>,
 }
 
 /// 查询下一个可用 Linux UID/GID 参数。
@@ -1072,9 +1244,14 @@ pub struct LinuxUserIdsResult {
 /// 创建/确认 Linux 系统账号参数。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LinuxUserEnsureParams {
+    pub user_id: i64,
     pub username: String,
     pub uid: u32,
     pub gid: u32,
+    /// 新用户的角色（随票据绑定，创建完成后写入 Helper 身份映射）。
+    pub role: Role,
+    /// 绑定 user_id + username + uid/gid + 角色的一次性票据。
+    pub ticket: TicketUse,
 }
 
 /// 同步 Linux 系统账号改名 / UID / GID 参数。
@@ -1087,6 +1264,8 @@ pub struct LinuxUserSyncParams {
     pub old_gid: u32,
     pub new_uid: u32,
     pub new_gid: u32,
+    /// 绑定 user_id + 旧/新身份的一次性票据。
+    pub ticket: TicketUse,
 }
 
 /// 删除 Linux 系统账号参数。
@@ -1096,6 +1275,8 @@ pub struct LinuxUserDeleteParams {
     pub username: String,
     pub uid: u32,
     pub gid: u32,
+    /// 绑定 user_id + username + uid/gid 的一次性票据。
+    pub ticket: TicketUse,
 }
 
 /// Linux 系统账号同步结果。
@@ -1131,6 +1312,8 @@ pub struct UserAuthResult {
 pub struct UserSetPasswordParams {
     pub user_id: i64,
     pub password: SecretString,
+    /// 绑定 user_id + username/uid + 新密码摘要的一次性票据。
+    pub ticket: TicketUse,
 }
 
 /// Linux 密码修改结果（不含密码）。
@@ -1145,6 +1328,12 @@ pub struct UserPasswordResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityRemoveParams {
     pub user_id: i64,
+    /// Core 用户表中的用户名（与 user_id 一起绑定票据摘要）。
+    #[serde(default)]
+    pub username: String,
+    /// 映射存在时必须携带的一次性票据；映射不存在时为幂等空操作。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TicketUse>,
 }
 
 /// 列出映射（用于 Core 启动对账与排障）。
@@ -1710,6 +1899,9 @@ pub struct SmbApplyParams {
     pub enabled: bool,
     #[serde(default)]
     pub shares: Vec<SmbShareSpec>,
+    /// 绑定 enabled + shares 的一次性票据；缺省仅当目标配置与现存文件完全一致时才允许。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<TicketUse>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1725,6 +1917,8 @@ pub struct SmbApplyResult {
 pub struct SmbSetPasswordParams {
     pub user_id: i64,
     pub password: SecretString,
+    /// 绑定 user_id + username/uid + 新密码摘要的一次性票据。
+    pub ticket: TicketUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1737,6 +1931,8 @@ pub struct SmbPasswordResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigPatchParams {
     pub patch: serde_json::Value,
+    /// 绑定规范化 patch 内容的一次性票据。
+    pub ticket: TicketUse,
 }
 
 /// 设置写回结果；`config` 是校验后的完整配置（Core 据此构造公开视图）。
@@ -3108,6 +3304,207 @@ pub fn user_identity_digest(op: OperationKind, username: &str, uid: u32, gid: u3
     )
 }
 
+/// 带角色的身份映射票据摘要：`{ username, uid, gid, role }`。
+///
+/// 前端/CLI 在 `user.create` / `user.update` 重新认证时使用；
+/// 让票据绑定角色变更，防止拿身份票据擅自提权。
+#[must_use]
+pub fn user_identity_role_digest(
+    op: OperationKind,
+    username: &str,
+    uid: u32,
+    gid: u32,
+    role: Role,
+) -> String {
+    operation_digest(
+        op,
+        username,
+        &serde_json::json!({
+            "username": username,
+            "uid": uid,
+            "gid": gid,
+            "role": role.as_str(),
+        }),
+    )
+}
+
+/// `identity_put` 子票据摘要：在角色摘要基础上再绑定 user_id，
+/// 防止拿其他用户的更新票据写入任意 user_id 映射。
+#[must_use]
+pub fn user_identity_entry_digest(
+    op: OperationKind,
+    user_id: i64,
+    username: &str,
+    uid: u32,
+    gid: u32,
+    role: Role,
+) -> String {
+    operation_digest(
+        op,
+        username,
+        &serde_json::json!({
+            "user_id": user_id,
+            "username": username,
+            "uid": uid,
+            "gid": gid,
+            "role": role.as_str(),
+        }),
+    )
+}
+
+/// 新密码摘要（带域分隔的 SHA-256）：不存明文，只用于把票据绑定到待设密码。
+#[must_use]
+pub fn password_digest(password: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"ovonas.password.v1\x1f");
+    hasher.update(password.as_bytes());
+    to_hex(&hasher.finalize())
+}
+
+fn password_plan(user_id: i64, username: &str, uid: u32, password_hash: &str) -> serde_json::Value {
+    serde_json::json!({
+        "user_id": user_id,
+        "username": username,
+        "uid": uid,
+        "password_sha256": password_hash,
+    })
+}
+
+/// 修改宿主 Linux 密码票据的规范化摘要（目标为用户名）。
+#[must_use]
+pub fn user_password_digest(user_id: i64, username: &str, uid: u32, password_hash: &str) -> String {
+    operation_digest(
+        OperationKind::UserSetPassword,
+        username,
+        &password_plan(user_id, username, uid, password_hash),
+    )
+}
+
+/// 修改 Samba 密码票据的规范化摘要（目标为用户名）。
+#[must_use]
+pub fn smb_password_digest(user_id: i64, username: &str, uid: u32, password_hash: &str) -> String {
+    operation_digest(
+        OperationKind::SmbSetPassword,
+        username,
+        &password_plan(user_id, username, uid, password_hash),
+    )
+}
+
+/// 创建宿主 Linux 账号票据的规范化摘要（绑定 user_id、用户名、UID/GID 与角色）。
+#[must_use]
+pub fn linux_user_ensure_digest(
+    user_id: i64,
+    username: &str,
+    uid: u32,
+    gid: u32,
+    role: Role,
+) -> String {
+    operation_digest(
+        OperationKind::LinuxUserEnsure,
+        username,
+        &serde_json::json!({
+            "user_id": user_id,
+            "username": username,
+            "uid": uid,
+            "gid": gid,
+            "role": role.as_str(),
+        }),
+    )
+}
+
+/// 同步宿主 Linux 账号票据的规范化摘要：绑定 user_id 与旧/新身份。
+#[must_use]
+pub fn linux_user_sync_digest(
+    user_id: i64,
+    old_username: &str,
+    old_uid: u32,
+    old_gid: u32,
+    new_username: &str,
+    new_uid: u32,
+    new_gid: u32,
+) -> String {
+    operation_digest(
+        OperationKind::LinuxUserSync,
+        new_username,
+        &serde_json::json!({
+            "user_id": user_id,
+            "old_username": old_username,
+            "old_uid": old_uid,
+            "old_gid": old_gid,
+            "new_username": new_username,
+            "new_uid": new_uid,
+            "new_gid": new_gid,
+        }),
+    )
+}
+
+/// 删除宿主 Linux 账号票据的规范化摘要。
+#[must_use]
+pub fn linux_user_delete_digest(user_id: i64, username: &str, uid: u32, gid: u32) -> String {
+    operation_digest(
+        OperationKind::LinuxUserDelete,
+        username,
+        &serde_json::json!({
+            "user_id": user_id,
+            "username": username,
+            "uid": uid,
+            "gid": gid,
+        }),
+    )
+}
+
+/// 删除身份映射票据的规范化摘要。
+#[must_use]
+pub fn identity_remove_digest(user_id: i64, username: &str) -> String {
+    operation_digest(
+        OperationKind::IdentityRemove,
+        username,
+        &serde_json::json!({ "user_id": user_id, "username": username }),
+    )
+}
+
+/// Samba 共享配置应用的规范目标。
+pub const SMB_APPLY_TARGET: &str = "smb";
+
+/// Samba 共享配置应用的规范化计划（`shares` 按名称排序；与前端 `smbApplyPlan` 一致）。
+#[must_use]
+pub fn smb_apply_plan(enabled: bool, shares: &[SmbShareSpec]) -> serde_json::Value {
+    let mut sorted: Vec<&SmbShareSpec> = shares.iter().collect();
+    sorted.sort_by(|left, right| left.name.cmp(&right.name));
+    let items: Vec<serde_json::Value> = sorted
+        .into_iter()
+        .map(|share| {
+            serde_json::json!({
+                "name": share.name,
+                "path": share.path,
+                "read_only": share.read_only,
+                "comment": share.comment,
+            })
+        })
+        .collect();
+    serde_json::json!({ "enabled": enabled, "shares": items })
+}
+
+/// Samba 共享配置应用的授权摘要。
+#[must_use]
+pub fn smb_apply_digest(enabled: bool, shares: &[SmbShareSpec]) -> String {
+    operation_digest(
+        OperationKind::SmbApply,
+        SMB_APPLY_TARGET,
+        &smb_apply_plan(enabled, shares),
+    )
+}
+
+/// 配置写回的规范目标。
+pub const CONFIG_PATCH_TARGET: &str = "config";
+
+/// 配置写回票据的规范化摘要：绑定完整 patch 对象。
+#[must_use]
+pub fn config_patch_digest(patch: &serde_json::Value) -> String {
+    operation_digest(OperationKind::ConfigPatch, CONFIG_PATCH_TARGET, patch)
+}
+
 /// 规范化 JSON：对象键排序递归、数组保序、无多余空白。
 #[must_use]
 pub fn canonical_json(value: &serde_json::Value) -> String {
@@ -3534,10 +3931,141 @@ mod p1_tests {
             "app_update",
             "app_uninstall",
             "file_purge",
+            "ticket_delegate",
+            "config_patch",
+            "smb_apply",
         ] {
             assert!(KNOWN_METHODS.contains(&method), "缺少白名单方法 {method}");
         }
-        assert_eq!(KNOWN_METHODS.len(), 76);
+        assert_eq!(KNOWN_METHODS.len(), 77);
+    }
+
+    #[test]
+    fn role_policy_limits_system_operations() {
+        // 普通用户只能签自己的文件/容器类操作，不能签存储/用户/配置/网络。
+        for op in [
+            OperationKind::UserCreate,
+            OperationKind::UserUpdate,
+            OperationKind::UserDelete,
+            OperationKind::UserSetPassword,
+            OperationKind::SmbSetPassword,
+            OperationKind::LinuxUserEnsure,
+            OperationKind::LinuxUserSync,
+            OperationKind::LinuxUserDelete,
+            OperationKind::SmbApply,
+            OperationKind::ConfigPatch,
+            OperationKind::StoragePoolDestroy,
+            OperationKind::DiskWipe,
+            OperationKind::NetworkManage,
+        ] {
+            assert!(
+                !op.allowed_for_role(Role::User),
+                "{} 不应允许普通用户",
+                op.as_str()
+            );
+            assert!(!op.allowed_for_role(Role::ReadOnly));
+        }
+        assert!(OperationKind::ConfigPatch.allowed_for_role(Role::Administrator));
+        assert!(OperationKind::FilePurge.allowed_for_role(Role::User));
+        assert!(!OperationKind::FilePurge.allowed_for_role(Role::ReadOnly));
+        assert!(OperationKind::SmbApply.allowed_for_role(Role::Operator));
+        assert!(!OperationKind::StoragePoolDestroy.allowed_for_role(Role::Operator));
+    }
+
+    #[test]
+    fn user_lifecycle_digests_bind_identity_and_password() {
+        let password_hash = password_digest("secret-pass");
+        assert_ne!(password_hash, password_digest("other-pass"));
+        let base = user_password_digest(7, "alice", 1000, &password_hash);
+        assert_eq!(base.len(), 64);
+        assert_ne!(base, user_password_digest(8, "alice", 1000, &password_hash));
+        assert_ne!(base, user_password_digest(7, "bob", 1000, &password_hash));
+        assert_ne!(base, user_password_digest(7, "alice", 1001, &password_hash));
+        assert_ne!(base, smb_password_digest(7, "alice", 1000, &password_hash));
+        assert_ne!(
+            base,
+            user_password_digest(7, "alice", 1000, &password_digest("x"))
+        );
+
+        let ensure = linux_user_ensure_digest(7, "alice", 1000, 1000, Role::Administrator);
+        assert_ne!(
+            ensure,
+            linux_user_ensure_digest(7, "alice", 1000, 1000, Role::User)
+        );
+        let sync = linux_user_sync_digest(7, "alice", 1000, 1000, "alice2", 1001, 1001);
+        assert_ne!(
+            sync,
+            linux_user_sync_digest(7, "alice2", 1001, 1001, "alice", 1000, 1000)
+        );
+        let entry = user_identity_entry_digest(
+            OperationKind::UserUpdate,
+            7,
+            "alice",
+            1000,
+            1000,
+            Role::User,
+        );
+        assert_ne!(
+            entry,
+            user_identity_entry_digest(
+                OperationKind::UserUpdate,
+                8,
+                "alice",
+                1000,
+                1000,
+                Role::User,
+            )
+        );
+        assert_ne!(
+            entry,
+            user_identity_entry_digest(
+                OperationKind::UserUpdate,
+                7,
+                "alice",
+                1000,
+                1000,
+                Role::Administrator,
+            )
+        );
+        assert_ne!(
+            user_identity_role_digest(OperationKind::UserCreate, "alice", 1000, 1000, Role::User),
+            user_identity_role_digest(
+                OperationKind::UserCreate,
+                "alice",
+                1000,
+                1000,
+                Role::Administrator
+            ),
+        );
+    }
+
+    #[test]
+    fn smb_apply_and_config_patch_digests_bind_payload() {
+        let shares = vec![
+            SmbShareSpec {
+                name: "media".to_owned(),
+                path: "/mnt/media".to_owned(),
+                read_only: false,
+                comment: Some("media".to_owned()),
+            },
+            SmbShareSpec {
+                name: "docs".to_owned(),
+                path: "/mnt/docs".to_owned(),
+                read_only: true,
+                comment: None,
+            },
+        ];
+        let base = smb_apply_digest(true, &shares);
+        // 拼接顺序不影响摘要（按名称排序）。
+        let mut reversed = shares.clone();
+        reversed.reverse();
+        assert_eq!(base, smb_apply_digest(true, &reversed));
+        assert_ne!(base, smb_apply_digest(false, &shares));
+
+        let patch = serde_json::json!({ "hostname": "nas.local" });
+        let other = serde_json::json!({ "hostname": "evil.local" });
+        assert_eq!(config_patch_digest(&patch).len(), 64);
+        assert_ne!(config_patch_digest(&patch), config_patch_digest(&other));
     }
 
     #[test]
