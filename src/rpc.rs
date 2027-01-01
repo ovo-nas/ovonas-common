@@ -3337,10 +3337,60 @@ pub fn audit_archive_run_digest() -> String {
     )
 }
 
+/// 用户生命周期票据的稳定目标标识（与用户名解耦，避免改名/预分配后票据指向不一致）。
+#[must_use]
+pub fn user_target(user_id: i64) -> String {
+    format!("user:{user_id}")
+}
+
+/// 解析用户生命周期票据的规范目标 `user:<id>`（仅接受正整数、无前导零/符号）。
+#[must_use]
+pub fn parse_user_target(target: &str) -> Option<i64> {
+    let raw = target.strip_prefix("user:")?;
+    let id: i64 = raw.parse().ok()?;
+    (id > 0 && target == format!("user:{id}")).then_some(id)
+}
+
 /// 删除用户票据的稳定目标标识（与用户名解耦，避免改名后票据仍然可用）。
 #[must_use]
 pub fn user_delete_target(user_id: i64) -> String {
-    format!("user:{user_id}")
+    user_target(user_id)
+}
+
+/// 创建用户父票据摘要：绑定 user_id、用户名、UID/GID 与角色，目标 `user:<id>`。
+///
+/// 前端 `UsersPage` 在 `user.create` 重新认证时必须使用相同计划
+/// `{ user_id, username, uid, gid, role }` 与目标 `user:<id>` 计算摘要。
+#[must_use]
+pub fn user_create_digest(user_id: i64, username: &str, uid: u32, gid: u32, role: Role) -> String {
+    operation_digest(
+        OperationKind::UserCreate,
+        &user_target(user_id),
+        &serde_json::json!({
+            "user_id": user_id,
+            "username": username,
+            "uid": uid,
+            "gid": gid,
+            "role": role.as_str(),
+        }),
+    )
+}
+
+/// 更新用户父票据摘要：目标 `user:<id>`，计划 `{ username, uid, gid, role }`。
+///
+/// 与前端 `userIdentityPlan(username, uid, gid, role)` 的目标 `user:<id>` 一致。
+#[must_use]
+pub fn user_update_digest(user_id: i64, username: &str, uid: u32, gid: u32, role: Role) -> String {
+    operation_digest(
+        OperationKind::UserUpdate,
+        &user_target(user_id),
+        &serde_json::json!({
+            "username": username,
+            "uid": uid,
+            "gid": gid,
+            "role": role.as_str(),
+        }),
+    )
 }
 
 /// 删除用户的规范化操作摘要。Core、CLI 与前端必须用同一规则计算。
@@ -3353,48 +3403,27 @@ pub fn user_delete_digest(user_id: i64, username: &str) -> String {
     )
 }
 
-/// 用户身份映射票据的规范化摘要：绑定用户名、宿主机 UID 与 GID。
-///
-/// 前端 `UsersPage` 在 `user.create` 重新认证时必须使用相同字段
-/// `{ username, uid, gid }` 与目标用户名计算摘要。
+/// 用户身份映射票据的规范化摘要（旧映射无角色时的兼容路径）：绑定 user_id、用户名、宿主机 UID 与 GID。
 #[must_use]
-pub fn user_identity_digest(op: OperationKind, username: &str, uid: u32, gid: u32) -> String {
-    operation_digest(
-        op,
-        username,
-        &serde_json::json!({
-            "username": username,
-            "uid": uid,
-            "gid": gid,
-        }),
-    )
-}
-
-/// 带角色的身份映射票据摘要：`{ username, uid, gid, role }`。
-///
-/// 前端/CLI 在 `user.create` / `user.update` 重新认证时使用；
-/// 让票据绑定角色变更，防止拿身份票据擅自提权。
-#[must_use]
-pub fn user_identity_role_digest(
+pub fn user_identity_digest(
     op: OperationKind,
+    user_id: i64,
     username: &str,
     uid: u32,
     gid: u32,
-    role: Role,
 ) -> String {
     operation_digest(
         op,
-        username,
+        &user_target(user_id),
         &serde_json::json!({
             "username": username,
             "uid": uid,
             "gid": gid,
-            "role": role.as_str(),
         }),
     )
 }
 
-/// `identity_put` 子票据摘要：在角色摘要基础上再绑定 user_id，
+/// `identity_put` 子票据摘要：绑定 user_id、用户名、UID/GID 与角色，
 /// 防止拿其他用户的更新票据写入任意 user_id 映射。
 #[must_use]
 pub fn user_identity_entry_digest(
@@ -3407,7 +3436,7 @@ pub fn user_identity_entry_digest(
 ) -> String {
     operation_digest(
         op,
-        username,
+        &user_target(user_id),
         &serde_json::json!({
             "user_id": user_id,
             "username": username,
@@ -3437,27 +3466,27 @@ fn password_plan(user_id: i64, username: &str, uid: u32, password_hash: &str) ->
     })
 }
 
-/// 修改宿主 Linux 密码票据的规范化摘要（目标为用户名）。
+/// 修改宿主 Linux 密码票据的规范化摘要（目标为 `user:<id>`）。
 #[must_use]
 pub fn user_password_digest(user_id: i64, username: &str, uid: u32, password_hash: &str) -> String {
     operation_digest(
         OperationKind::UserSetPassword,
-        username,
+        &user_target(user_id),
         &password_plan(user_id, username, uid, password_hash),
     )
 }
 
-/// 修改 Samba 密码票据的规范化摘要（目标为用户名）。
+/// 修改 Samba 密码票据的规范化摘要（目标为 `user:<id>`）。
 #[must_use]
 pub fn smb_password_digest(user_id: i64, username: &str, uid: u32, password_hash: &str) -> String {
     operation_digest(
         OperationKind::SmbSetPassword,
-        username,
+        &user_target(user_id),
         &password_plan(user_id, username, uid, password_hash),
     )
 }
 
-/// 创建宿主 Linux 账号票据的规范化摘要（绑定 user_id、用户名、UID/GID 与角色）。
+/// 创建宿主 Linux 账号票据的规范化摘要（绑定 user_id、用户名、UID/GID 与角色，目标 `user:<id>`）。
 #[must_use]
 pub fn linux_user_ensure_digest(
     user_id: i64,
@@ -3468,7 +3497,7 @@ pub fn linux_user_ensure_digest(
 ) -> String {
     operation_digest(
         OperationKind::LinuxUserEnsure,
-        username,
+        &user_target(user_id),
         &serde_json::json!({
             "user_id": user_id,
             "username": username,
@@ -3479,7 +3508,7 @@ pub fn linux_user_ensure_digest(
     )
 }
 
-/// 同步宿主 Linux 账号票据的规范化摘要：绑定 user_id 与旧/新身份。
+/// 同步宿主 Linux 账号票据的规范化摘要：绑定 user_id 与旧/新身份（目标 `user:<id>`）。
 #[must_use]
 pub fn linux_user_sync_digest(
     user_id: i64,
@@ -3492,7 +3521,7 @@ pub fn linux_user_sync_digest(
 ) -> String {
     operation_digest(
         OperationKind::LinuxUserSync,
-        new_username,
+        &user_target(user_id),
         &serde_json::json!({
             "user_id": user_id,
             "old_username": old_username,
@@ -3505,12 +3534,12 @@ pub fn linux_user_sync_digest(
     )
 }
 
-/// 删除宿主 Linux 账号票据的规范化摘要。
+/// 删除宿主 Linux 账号票据的规范化摘要（目标 `user:<id>`）。
 #[must_use]
 pub fn linux_user_delete_digest(user_id: i64, username: &str, uid: u32, gid: u32) -> String {
     operation_digest(
         OperationKind::LinuxUserDelete,
-        username,
+        &user_target(user_id),
         &serde_json::json!({
             "user_id": user_id,
             "username": username,
@@ -3520,12 +3549,12 @@ pub fn linux_user_delete_digest(user_id: i64, username: &str, uid: u32, gid: u32
     )
 }
 
-/// 删除身份映射票据的规范化摘要。
+/// 删除身份映射票据的规范化摘要（目标 `user:<id>`）。
 #[must_use]
 pub fn identity_remove_digest(user_id: i64, username: &str) -> String {
     operation_digest(
         OperationKind::IdentityRemove,
-        username,
+        &user_target(user_id),
         &serde_json::json!({ "user_id": user_id, "username": username }),
     )
 }
@@ -4209,16 +4238,58 @@ mod p1_tests {
                 Role::Administrator,
             )
         );
-        assert_ne!(
-            user_identity_role_digest(OperationKind::UserCreate, "alice", 1000, 1000, Role::User),
-            user_identity_role_digest(
+        let create = user_create_digest(7, "alice", 1000, 1000, Role::User);
+        assert_eq!(
+            create,
+            operation_digest(
                 OperationKind::UserCreate,
-                "alice",
-                1000,
-                1000,
-                Role::Administrator
-            ),
+                "user:7",
+                &serde_json::json!({
+                    "user_id": 7,
+                    "username": "alice",
+                    "uid": 1000,
+                    "gid": 1000,
+                    "role": "user",
+                }),
+            )
         );
+        assert_ne!(
+            create,
+            user_create_digest(8, "alice", 1000, 1000, Role::User)
+        );
+        assert_ne!(create, user_create_digest(7, "bob", 1000, 1000, Role::User));
+        assert_ne!(
+            create,
+            user_create_digest(7, "alice", 1000, 1000, Role::Administrator)
+        );
+
+        let update = user_update_digest(7, "alice", 1000, 1000, Role::User);
+        assert_eq!(
+            update,
+            operation_digest(
+                OperationKind::UserUpdate,
+                "user:7",
+                &serde_json::json!({
+                    "username": "alice",
+                    "uid": 1000,
+                    "gid": 1000,
+                    "role": "user",
+                }),
+            )
+        );
+        assert_ne!(
+            update,
+            user_update_digest(8, "alice", 1000, 1000, Role::User)
+        );
+        assert_ne!(
+            update,
+            user_create_digest(7, "alice", 1000, 1000, Role::User)
+        );
+
+        assert_eq!(parse_user_target("user:7"), Some(7));
+        for bad in ["user:0", "user:-1", "user:07", "user:+7", "alice", "user:"] {
+            assert_eq!(parse_user_target(bad), None, "{bad}");
+        }
     }
 
     #[test]
