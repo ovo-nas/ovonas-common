@@ -58,6 +58,10 @@ pub enum OperationKind {
     ImagePull,
     ComposeManage,
     NetworkManage,
+    /// 确认网络 commit-confirm 变更（保留新配置）。
+    NetworkConfirm,
+    /// 立即回滚网络 commit-confirm 变更。
+    NetworkRollback,
     RuntimeSettings,
     /// 清空审计日志（只删 Core 审计表与 JSONL 文件）。
     AuditClear,
@@ -118,6 +122,8 @@ impl OperationKind {
             Self::ImagePull => "image.pull",
             Self::ComposeManage => "compose.manage",
             Self::NetworkManage => "network.manage",
+            Self::NetworkConfirm => "network.confirm",
+            Self::NetworkRollback => "network.rollback",
             Self::RuntimeSettings => "runtime.settings",
             Self::AuditClear => "audit.clear",
             Self::AuditArchive => "audit.archive",
@@ -160,6 +166,8 @@ impl OperationKind {
             | Op::IdentityRemove
             | Op::ConfigPatch
             | Op::NetworkManage
+            | Op::NetworkConfirm
+            | Op::NetworkRollback
             | Op::RuntimeInstall
             | Op::AuditClear
             | Op::AuditArchive
@@ -498,6 +506,8 @@ impl RpcRequest {
             Self::AppInstall(params) | Self::AppUpdate(params) => Some(params.ticket.clone()),
             Self::AppUninstall(params) => Some(params.ticket.clone()),
             Self::NetworkConfigure(params) => Some(params.ticket.clone()),
+            Self::NetworkConfirm(params) => Some(params.ticket.clone()),
+            Self::NetworkRollback(params) => Some(params.ticket.clone()),
             Self::RuntimeNetworkAction(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetMirrors(params) => Some(params.ticket.clone()),
             Self::RuntimePreferencesSetProxy(params) => Some(params.ticket.clone()),
@@ -1122,6 +1132,7 @@ pub struct NetworkConfigureResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkConfirmParams {
     pub change_id: String,
+    pub ticket: TicketUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1134,6 +1145,7 @@ pub struct NetworkConfirmResult {
 pub struct NetworkRollbackParams {
     #[serde(default)]
     pub change_id: Option<String>,
+    pub ticket: TicketUse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3229,6 +3241,26 @@ pub fn network_config_digest(config: &NetworkConfig) -> String {
     operation_digest(OperationKind::NetworkManage, NETWORK_CONFIG_TARGET, &plan)
 }
 
+/// 网络确认票据摘要：绑定待确认的 `change_id`，防止确认另一个变更。
+#[must_use]
+pub fn network_confirm_digest(change_id: &str) -> String {
+    operation_digest(
+        OperationKind::NetworkConfirm,
+        NETWORK_CONFIG_TARGET,
+        &serde_json::json!({ "change_id": change_id }),
+    )
+}
+
+/// 网络回滚票据摘要：绑定 `change_id`（`None` 序列化为 `null`，表示回滚当前唯一待确认变更）。
+#[must_use]
+pub fn network_rollback_digest(change_id: Option<&str>) -> String {
+    operation_digest(
+        OperationKind::NetworkRollback,
+        NETWORK_CONFIG_TARGET,
+        &serde_json::json!({ "change_id": change_id }),
+    )
+}
+
 pub fn network_action_digest(action: NetworkAction, name: &str) -> String {
     operation_digest(
         OperationKind::NetworkManage,
@@ -3740,6 +3772,111 @@ mod digest_tests {
         let ping = Request::new(RpcRequest::Ping(PingParams::default()));
         assert!(ping.body.ticket_use().is_none());
     }
+
+    #[test]
+    fn network_confirm_and_rollback_digests_match_frontend_vectors() {
+        let change_id = "11111111-2222-3333-4444-555555555555";
+        // 与 web/src/lib/digest.ts（canonicalJson + operationDigest）独立计算结果一致：
+        // network.confirm | system-network | {"change_id":"..."}
+        assert_eq!(
+            network_confirm_digest(change_id),
+            "14750550406e4357345f5b767688533efa2772576ea19dc10927cb60790b06ac"
+        );
+        // network.rollback | system-network | {"change_id":"..."}
+        assert_eq!(
+            network_rollback_digest(Some(change_id)),
+            "aa645086df58a56c237771541513df2d7830f5ec9a2807c026e2f5095d00b28a"
+        );
+        // network.rollback | system-network | {"change_id":null}
+        assert_eq!(
+            network_rollback_digest(None),
+            "e7d8669c609a8c4007c923943348fb639ae6f222fd24105ac2d706d0318d2714"
+        );
+        assert_eq!(
+            canonical_json(&serde_json::json!({ "change_id": Option::<&str>::None })),
+            r#"{"change_id":null}"#
+        );
+        assert_eq!(
+            network_rollback_digest(None),
+            operation_digest(
+                OperationKind::NetworkRollback,
+                NETWORK_CONFIG_TARGET,
+                &serde_json::json!({ "change_id": null }),
+            )
+        );
+        assert_eq!(
+            network_confirm_digest(change_id),
+            operation_digest(
+                OperationKind::NetworkConfirm,
+                NETWORK_CONFIG_TARGET,
+                &serde_json::json!({ "change_id": change_id }),
+            )
+        );
+        assert_ne!(
+            network_confirm_digest(change_id),
+            network_rollback_digest(Some(change_id))
+        );
+        assert_ne!(
+            network_confirm_digest(change_id),
+            network_confirm_digest("22222222-2222-3333-4444-555555555555")
+        );
+        assert_ne!(
+            network_rollback_digest(Some(change_id)),
+            network_rollback_digest(None)
+        );
+    }
+
+    #[test]
+    fn network_confirm_and_rollback_operations_round_trip() {
+        assert_eq!(OperationKind::NetworkConfirm.as_str(), "network.confirm");
+        assert_eq!(OperationKind::NetworkRollback.as_str(), "network.rollback");
+        assert_eq!(
+            serde_json::to_string(&OperationKind::NetworkConfirm).expect("json"),
+            r#""network_confirm""#
+        );
+        assert_eq!(
+            serde_json::to_string(&OperationKind::NetworkRollback).expect("json"),
+            r#""network_rollback""#
+        );
+        let parsed: OperationKind = serde_json::from_str(r#""network_confirm""#).expect("parse");
+        assert_eq!(parsed, OperationKind::NetworkConfirm);
+        let parsed: OperationKind = serde_json::from_str(r#""network_rollback""#).expect("parse");
+        assert_eq!(parsed, OperationKind::NetworkRollback);
+
+        let context = TicketUse {
+            token: TicketToken::new("token"),
+            op: OperationKind::NetworkConfirm,
+            target: NETWORK_CONFIG_TARGET.to_owned(),
+            operation_digest: "digest".to_owned(),
+        };
+        let confirm = Request::new(RpcRequest::NetworkConfirm(NetworkConfirmParams {
+            change_id: "11111111-2222-3333-4444-555555555555".to_owned(),
+            ticket: context.clone(),
+        }));
+        let usage = confirm.body.ticket_use().expect("confirm 必须携带票据");
+        assert_eq!(usage.op, OperationKind::NetworkConfirm);
+        let bytes = serde_json::to_vec(&confirm).expect("serialize");
+        let decoded = Request::decode(&bytes).expect("decode");
+        assert_eq!(decoded.body.method(), "network_confirm");
+        assert_eq!(decoded.body.ticket_use(), Some(context.clone()));
+
+        let rollback = Request::new(RpcRequest::NetworkRollback(NetworkRollbackParams {
+            change_id: None,
+            ticket: context.clone(),
+        }));
+        assert_eq!(rollback.body.ticket_use(), Some(context.clone()));
+        let bytes = serde_json::to_vec(&rollback).expect("serialize");
+        let decoded = Request::decode(&bytes).expect("decode");
+        assert_eq!(decoded.body.method(), "network_rollback");
+        assert_eq!(decoded.body.ticket_use(), Some(context));
+
+        // ticket 是必填字段：缺失时反序列化必须失败。
+        let missing = serde_json::json!({
+            "method": "network_confirm",
+            "params": { "change_id": "11111111-2222-3333-4444-555555555555" }
+        });
+        assert!(serde_json::from_value::<RpcRequest>(missing).is_err());
+    }
 }
 
 #[cfg(test)]
@@ -3987,6 +4124,8 @@ mod p1_tests {
             OperationKind::StoragePoolDestroy,
             OperationKind::DiskWipe,
             OperationKind::NetworkManage,
+            OperationKind::NetworkConfirm,
+            OperationKind::NetworkRollback,
         ] {
             assert!(
                 !op.allowed_for_role(Role::User),
@@ -4000,6 +4139,15 @@ mod p1_tests {
         assert!(!OperationKind::FilePurge.allowed_for_role(Role::ReadOnly));
         assert!(OperationKind::SmbApply.allowed_for_role(Role::Operator));
         assert!(!OperationKind::StoragePoolDestroy.allowed_for_role(Role::Operator));
+        for op in [
+            OperationKind::NetworkConfirm,
+            OperationKind::NetworkRollback,
+        ] {
+            assert!(op.allowed_for_role(Role::Administrator), "{}", op.as_str());
+            assert!(!op.allowed_for_role(Role::Operator), "{}", op.as_str());
+            assert!(!op.allowed_for_role(Role::User), "{}", op.as_str());
+            assert!(!op.allowed_for_role(Role::ReadOnly), "{}", op.as_str());
+        }
     }
 
     #[test]
