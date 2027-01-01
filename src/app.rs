@@ -4,8 +4,10 @@
 //! Helper 各自独立调用同一实现；`app_action_digest` 绑定具体 Compose 内容哈希
 //! 与元数据，避免“授权预览 A、部署 B”。
 //!
-//! v1 只支持单 Compose 文件、字面量配置与命名卷；拒绝 bind mount、特权模式、
-//! host 网络/PID/IPC、cap_add、devices、build、env_file 及变量占位。
+//! v1 只支持单 Compose 文件、字面量配置与命名卷；商店应用严格拒绝 bind mount，
+//! 通用 Compose 仅允许位于受控存储根目录（用户个人 UUID 目录）内的绝对路径
+//! bind mount。两者都拒绝特权模式、host 网络/PID/IPC、cap_add、devices、
+//! build、env_file 及变量占位。
 
 use std::collections::HashSet;
 
@@ -153,10 +155,32 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// 校验单份 Compose 是否属于安全子集；商店与用户自建 Compose 共用此实现。
+/// 校验单份 Compose 是否属于安全子集；商店应用使用此严格实现（只允许命名卷，
+/// 拒绝一切 bind mount）。
 ///
 /// 失败时返回 `app.compose_rejected`。
 pub fn validate_compose_subset(compose: &str) -> Result<(), Problem> {
+    validate_compose_subset_with_bind_roots(compose, &[]).map(|_| ())
+}
+
+/// 校验通用 Compose：在严格安全子集基础上，允许绝对路径 bind mount，但仅当
+/// 词法规范化后的源路径位于 `bind_roots` 中某个受控根目录之内或与根相等。
+///
+/// `bind_roots` 为空时与 [`validate_compose_subset`] 一样拒绝任何 bind mount。
+/// 失败时返回 `app.compose_rejected`。
+pub fn validate_compose_subset_with_bind_roots(
+    compose: &str,
+    bind_roots: &[String],
+) -> Result<(), Problem> {
+    validate_compose_subset_with_bind_roots_collect(compose, bind_roots).map(|_| ())
+}
+
+/// 同 [`validate_compose_subset_with_bind_roots`]，但返回通过词法校验的 bind
+/// source 规范绝对路径列表，供 Helper 做文件系统级（canonicalize/属主）复验。
+pub fn validate_compose_subset_with_bind_roots_collect(
+    compose: &str,
+    bind_roots: &[String],
+) -> Result<Vec<String>, Problem> {
     if compose.trim().is_empty() {
         return Err(rejected("Compose 内容不能为空"));
     }
@@ -196,8 +220,68 @@ pub fn validate_compose_subset(compose: &str) -> Result<(), Problem> {
     }
     let declared_volumes =
         parse_named_volumes(root_map.get(serde_yaml::Value::String("volumes".to_owned())))?;
+    let normalized_roots: Vec<String> = bind_roots
+        .iter()
+        .filter_map(|root| normalize_absolute_root(root))
+        .collect();
     let services = services.ok_or_else(|| rejected("Compose 缺少 services"))?;
-    validate_services(services, &declared_volumes)
+    let mut bind_sources = Vec::new();
+    validate_services(
+        services,
+        &declared_volumes,
+        &normalized_roots,
+        &mut bind_sources,
+    )?;
+    Ok(bind_sources)
+}
+
+/// 词法规范化受控 bind root：必须是绝对路径，禁止 `.`/`..`/空组件/控制字符/冒号；
+/// 去掉尾随 `/`（`/` 本身返回 `None`，不能作为受控根）。
+#[must_use]
+pub fn normalize_absolute_root(raw: &str) -> Option<String> {
+    normalize_compose_path(raw, true)
+}
+
+fn normalize_bind_source(raw: &str) -> Option<String> {
+    normalize_compose_path(raw, false)
+}
+
+fn normalize_compose_path(raw: &str, allow_trailing_slash: bool) -> Option<String> {
+    if !raw.starts_with('/') {
+        return None;
+    }
+    if raw.contains('\0') || raw.chars().any(char::is_control) || raw.contains(':') {
+        return None;
+    }
+    let trimmed = if allow_trailing_slash {
+        raw.trim_end_matches('/')
+    } else {
+        if raw.ends_with('/') {
+            return None;
+        }
+        raw
+    };
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for part in trimmed.split('/').skip(1) {
+        if part.is_empty() || part == "." || part == ".." {
+            return None;
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("/{}", parts.join("/")))
+}
+
+fn path_within_root(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn check_no_interpolation(value: &serde_yaml::Value) -> Result<(), Problem> {
@@ -284,6 +368,8 @@ fn valid_volume_name(name: &str) -> bool {
 fn validate_services(
     value: &serde_yaml::Value,
     declared_volumes: &HashSet<String>,
+    bind_roots: &[String],
+    bind_sources: &mut Vec<String>,
 ) -> Result<(), Problem> {
     let services = value
         .as_mapping()
@@ -327,7 +413,9 @@ fn validate_services(
                 "command" | "entrypoint" => validate_command(value)?,
                 "environment" => validate_environment(value)?,
                 "ports" => validate_ports(value)?,
-                "volumes" => validate_service_volumes(value, declared_volumes)?,
+                "volumes" => {
+                    validate_service_volumes(value, declared_volumes, bind_roots, bind_sources)?
+                }
                 "labels" => validate_labels(value)?,
                 "depends_on" => validate_depends_on(value, &names)?,
                 other => {
@@ -526,6 +614,8 @@ fn validate_port(text: &str) -> Result<(), Problem> {
 fn validate_service_volumes(
     value: &serde_yaml::Value,
     declared_volumes: &HashSet<String>,
+    bind_roots: &[String],
+    bind_sources: &mut Vec<String>,
 ) -> Result<(), Problem> {
     let items = value
         .as_sequence()
@@ -539,21 +629,44 @@ fn validate_service_volumes(
             .ok_or_else(|| rejected("volumes 每项必须是 source:target[:mode] 字符串"))?;
         let parts: Vec<&str> = text.split(':').collect();
         if parts.len() < 2 || parts.len() > 3 {
-            return Err(rejected("volumes 只允许 source:target[:ro|rw]"));
+            return Err(rejected(
+                "volumes 只允许 source:target[:ro|rw]（bind source 不能包含冒号）",
+            ));
         }
         let source = parts[0];
         let target = parts[1];
-        if source.is_empty()
-            || source.starts_with('/')
-            || source.starts_with('.')
-            || source.starts_with('~')
-            || source.contains('/')
-            || source.contains('\\')
-        {
+        if source.is_empty() {
             return Err(rejected("只允许命名卷，禁止宿主机 bind mount"));
         }
-        if !declared_volumes.contains(source) {
-            return Err(rejected(format!("卷 {source} 未在顶层 volumes 中声明")));
+        if source.starts_with('/') {
+            if source.contains(':') {
+                return Err(rejected("bind mount 源路径不能包含冒号"));
+            }
+            if bind_roots.is_empty() {
+                return Err(rejected("只允许命名卷，禁止宿主机 bind mount"));
+            }
+            let normalized = normalize_bind_source(source).ok_or_else(|| {
+                rejected("bind mount 源路径必须是不含 .、..、空组件、冒号或控制字符的规范绝对路径")
+            })?;
+            if !bind_roots
+                .iter()
+                .any(|root| path_within_root(&normalized, root))
+            {
+                return Err(rejected("bind mount 源路径不在允许的受控存储目录内"));
+            }
+            bind_sources.push(normalized);
+        } else {
+            if source.starts_with('.')
+                || source.starts_with('~')
+                || source.contains('/')
+                || source.contains('\\')
+                || source.contains(':')
+            {
+                return Err(rejected("只允许命名卷，禁止宿主机 bind mount"));
+            }
+            if !declared_volumes.contains(source) {
+                return Err(rejected(format!("卷 {source} 未在顶层 volumes 中声明")));
+            }
         }
         if !target.starts_with('/') || target.split('/').any(|part| part == "..") {
             return Err(rejected("容器内挂载路径必须是绝对路径且不含 .."));
@@ -756,6 +869,131 @@ volumes:
             base,
             app_update_digest("app", Some("1"), Some("repo"), Some("abc"), "sha")
         );
+    }
+
+    const BIND_ROOT: &str = "/mnt/data/11111111-1111-4111-8111-111111111111";
+
+    fn bind_compose(source: &str, target: &str, mode: &str) -> String {
+        format!(
+            "services:\n  app:\n    image: nginx:1.27\n    volumes:\n      - \"{source}:{target}:{mode}\"\n"
+        )
+    }
+
+    #[test]
+    fn bind_roots_allow_root_and_descendants_and_normalize_trailing_slash() {
+        let roots = vec![BIND_ROOT.to_owned()];
+        for source in [
+            BIND_ROOT.to_owned(),
+            format!("{BIND_ROOT}/docs"),
+            format!("{BIND_ROOT}/a/b/c.txt"),
+        ] {
+            validate_compose_subset_with_bind_roots(&bind_compose(&source, "/data", "ro"), &roots)
+                .unwrap_or_else(|error| panic!("应允许受控 bind mount {source}: {error}"));
+        }
+        // root 末尾 `/` 归一化后仍等价。
+        let trailing = vec![format!("{BIND_ROOT}/")];
+        validate_compose_subset_with_bind_roots(
+            &bind_compose(&format!("{BIND_ROOT}/docs"), "/data", "rw"),
+            &trailing,
+        )
+        .expect("尾随斜杠 root 应允许子路径");
+        // 命名卷仍然允许。
+        validate_compose_subset_with_bind_roots(VALID, &roots).expect("命名卷不受影响");
+    }
+
+    #[test]
+    fn bind_roots_reject_outside_relative_traversal_and_prefix_collision() {
+        let roots = vec![BIND_ROOT.to_owned()];
+        for source in [
+            "/etc/passwd".to_owned(),
+            "/home/alice/data".to_owned(),
+            "/mnt/other/data".to_owned(),
+            "/mnt/data/22222222-2222-4222-8222-222222222222/data".to_owned(),
+            format!("{BIND_ROOT}2/data"),
+            format!("{BIND_ROOT}-evil/data"),
+            format!("{BIND_ROOT}/../other/data"),
+            format!("{BIND_ROOT}/docs/../file"),
+            format!("{BIND_ROOT}//docs"),
+            format!("{BIND_ROOT}/./docs"),
+            format!("{BIND_ROOT}/"),
+            "./data".to_owned(),
+            "../data".to_owned(),
+            "~/data".to_owned(),
+            "relative/data".to_owned(),
+        ] {
+            let compose = bind_compose(&source, "/data", "ro");
+            assert!(
+                validate_compose_subset_with_bind_roots(&compose, &roots).is_err(),
+                "应拒绝 bind source：{source}"
+            );
+        }
+        // 含冒号 / 控制字符的源路径。
+        assert!(
+            validate_compose_subset_with_bind_roots(
+                &bind_compose(&format!("{BIND_ROOT}/a:b"), "/data", "ro"),
+                &roots
+            )
+            .is_err()
+        );
+        let control = format!(
+            "services:\n  app:\n    image: nginx\n    volumes:\n      - \"{BIND_ROOT}/a\\tb:/data:ro\"\n"
+        );
+        assert!(validate_compose_subset_with_bind_roots(&control, &roots).is_err());
+    }
+
+    #[test]
+    fn bind_roots_reject_bad_target_mode_and_root_lists() {
+        let roots = vec![BIND_ROOT.to_owned()];
+        for (target, mode) in [
+            ("data", "ro"),
+            ("/data/../etc", "ro"),
+            ("/data", "z"),
+            ("/data", "ro,rw"),
+        ] {
+            let compose = bind_compose(&format!("{BIND_ROOT}/docs"), target, mode);
+            assert!(
+                validate_compose_subset_with_bind_roots(&compose, &roots).is_err(),
+                "应拒绝 target={target} mode={mode}"
+            );
+        }
+        // 空 roots 拒绝任何 bind mount。
+        let compose = bind_compose(&format!("{BIND_ROOT}/docs"), "/data", "ro");
+        assert!(validate_compose_subset_with_bind_roots(&compose, &[]).is_err());
+        // 非法 root（相对路径、..、根目录）不能授权 bind mount。
+        for bad_root in ["", "/", "mnt/data", "/mnt/../etc", "/mnt/data//uuid"] {
+            let bad_roots = vec![bad_root.to_owned()];
+            assert!(
+                validate_compose_subset_with_bind_roots(&compose, &bad_roots).is_err(),
+                "非法 root 不应授权：{bad_root}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_subset_still_rejects_every_bind_mount() {
+        let compose = bind_compose(&format!("{BIND_ROOT}/docs"), "/data", "ro");
+        assert!(validate_compose_subset(&compose).is_err());
+        // 即使调用带 roots 的接口，危险字段仍被严格拒绝。
+        let roots = vec![BIND_ROOT.to_owned()];
+        for bad in [
+            "services:\n  app:\n    image: nginx\n    privileged: true\n",
+            "services:\n  app:\n    image: nginx\n    network_mode: host\n",
+            "services:\n  app:\n    image: nginx\n    pid: host\n",
+            "services:\n  app:\n    image: nginx\n    ipc: host\n",
+            "services:\n  app:\n    image: nginx\n    cap_add: [NET_ADMIN]\n",
+            "services:\n  app:\n    image: nginx\n    devices: [\"/dev/sda:/dev/sda\"]\n",
+            "services:\n  app:\n    image: nginx\n    security_opt: [\"seccomp:unconfined\"]\n",
+            "services:\n  app:\n    image: nginx\n    build: .\n",
+            "services:\n  app:\n    image: nginx\n    env_file: .env\n",
+            "services:\n  app:\n    image: nginx\n    user: root\n",
+            "services:\n  app:\n    image: nginx\n    container_name: web\n",
+            "services:\n  app:\n    image: nginx:${TAG}\n",
+        ] {
+            assert!(
+                validate_compose_subset_with_bind_roots(bad, &roots).is_err(),
+                "应拒绝：{bad}"
+            );
+        }
     }
 
     #[test]

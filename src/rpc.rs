@@ -1590,6 +1590,10 @@ pub struct RuntimeComposeActionParams {
     /// `up` 时可附带新建/覆盖的 compose.yaml 内容。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose: Option<String>,
+    /// Core 派生的受控 bind mount 根目录白名单（用户个人 UUID 存储目录），
+    /// 不是用户自由输入；不参与用户确认摘要，由 Helper 独立做文件系统复验。
+    #[serde(default)]
+    pub bind_roots: Vec<String>,
     pub ticket: TicketUse,
 }
 
